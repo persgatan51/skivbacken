@@ -147,7 +147,12 @@
   .qitem{border:1px solid var(--line);border-radius:12px;padding:10px;margin:8px 0}
   .qitem .cand:last-of-type{border-bottom:0}
   .qtop{display:flex;gap:10px;align-items:center}
-  .qimg{width:56px;height:56px;object-fit:cover;border-radius:6px;flex:none}
+  .qimg{width:84px;height:84px;object-fit:cover;border-radius:6px;flex:none;cursor:zoom-in}
+  .qitem .cand img{cursor:zoom-in}
+  #imgView{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:60;display:none;align-items:center;justify-content:center;flex-direction:column;padding:16px}
+  #imgView.open{display:flex}
+  #imgView img{max-width:100%;max-height:calc(100% - 50px);object-fit:contain;border-radius:8px}
+  #imgView .m{margin-top:12px;text-align:center}
   .scanbox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:8px 0;text-align:center}
   .scanbox .big{font-size:17px;font-weight:700;margin:6px 0}
   .log h3{margin:18px 0 2px;font-size:16px}
@@ -351,6 +356,7 @@
   <div class="actions"><button id="closeSettings" class="play" style="background:var(--acc);border-color:var(--acc);color:#111">Spara och stäng</button></div>
 </div></div></div>
 
+<div id="imgView" role="dialog" aria-label="Bild i stort format"></div>
 <div id="toast"></div>
 
 <script>
@@ -1218,8 +1224,9 @@ async function shrinkBlob(file, max) { return b64Blob(await toJpegBase64(file, m
 const photoDb = (() => {
   let p = null;
   const open = () => p || (p = new Promise((res, rej) => {
-    const r = indexedDB.open('skivbacken', 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore('jobs'); r.result.createObjectStore('gem'); };
+    // v2: 'view' = fotot i 1024 px för varje post i "Att granska", så att det kan visas i stort format.
+    const r = indexedDB.open('skivbacken', 2);
+    r.onupgradeneeded = () => { for (const s of ['jobs', 'gem', 'view']) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s); };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   }).catch(e => { p = null; throw e; }));
   const run = async (store, mode, fn) => {
@@ -2005,8 +2012,12 @@ $('#btnImport').onclick = () => {
 };
 
 /* ---------------- Ändringslogg (nyast överst) ---------------- */
-const WEB_VERSION = '2026-11-27';
+const WEB_VERSION = '2026-11-29';
 const CHANGELOG = [
+  { d: '2026-11-29', t: 'Större bilder i "Att granska"', i: [
+    'Ny: tryck på bilden i "Att granska" för att se den i stort format – både ditt foto och Discogs omslag för varje träff. Tryck igen (eller bakåt) för att stänga.',
+    'Fotona sparas nu i bättre upplösning, så att du ser vilken skiva det var. Foton som redan låg i "Att granska" har oftast bara den lilla bilden kvar, men Discogs omslag går att förstora för alla.',
+    'De små bilderna i listan är lite större.' ] },
   { d: '2026-11-27', t: 'Liknande skivor, inventering, skivquiz och säkrare backup', i: [
     'Ny: "Liknande i din samling" i skivans detaljvy och i Nu spelas: skivor ur din egen hylla med samma stil, skivbolag eller närliggande år. De du inte spelat på länge kommer först, och + 🌙 lägger dem i kvällens kö.',
     'Ny: "Inventering" under 📊. Bocka av skivorna du ser på hyllan (eller skanna streckkoden), ett fack i taget om du vill. Efteråt ser du vilka som inte hittades – kanske utlånade utan att det markerats.',
@@ -2389,6 +2400,7 @@ function addRecFromCand(c, status, auto = false) {
 function dropQueue(i) {
   const q = scanQueue[i]; if (!q) return;
   if (q.gem) photoDb.del('gem', q.id).catch(() => {});
+  photoDb.del('view', q.id).catch(() => {});
   markDeleted(q.id); scanQueue.splice(i, 1); saveQueue();
 }
 // Samma Discogs-post (id och typ, en master och en utgåva kan ha samma nummer) eller samma album.
@@ -2481,6 +2493,8 @@ function queuePhoto(res, img, retry = false) {
 async function queuePhotoSaved(res, file, retry = false, small = null, job = 0) {
   const q = queuePhoto(res, await photoThumb(small || file), retry);
   if (q && job) { q.job = job; saveQueue(); }
+  // Fotot i 1024 px, så att man kan trycka på den lilla bilden och se omslaget ordentligt.
+  if (q) { try { await photoDb.put('view', q.id, small || await shrinkBlob(file, 1024)); } catch (e) { console.log('photoDb', e); } }
   if (q && cfg.gemini && !res.code && !res.info && (res.gemRetry || res.err)) {
     try { await photoDb.put('gem', q.id, small || await shrinkBlob(file, 1024)); q.gem = true; saveQueue(); }
     catch (e) { console.log('photoDb', e); }
@@ -2579,7 +2593,8 @@ async function resumeCov() {
 }
 // Sparade Gemini-foton vars köpost inte finns längre (t.ex. borttagen via backup) tas bort.
 async function cleanGemPhotos() {
-  try { for (const k of await photoDb.keys('gem')) if (!scanQueue.some(q => q.id === k)) await photoDb.del('gem', k); } catch {}
+  for (const st of ['gem', 'view'])
+    try { for (const k of await photoDb.keys(st)) if (!scanQueue.some(q => q.id === k)) await photoDb.del(st, k); } catch {}
 }
 async function runCov() {
   if (cov.running) return;
@@ -2867,9 +2882,9 @@ function renderQueue() {
     const state = q.cands.length ? ' · vilken är det?' : q.retry ? ' · kunde inte sökas' : q.gem ? ' · Gemini hann inte svara'
       : q.code ? ' · hittades inte i Discogs' : ' · hittades inte';
     return `<div class="qitem">
-      <div class="qtop">${q.img ? `<img class="qimg" src="${esc(q.img)}" alt="">` : ''}<div class="m">${what}${guess}${state}</div></div>
+      <div class="qtop">${q.img ? `<img class="qimg" data-qimg="${qi}" src="${esc(q.img)}" alt="Ditt foto – tryck för att förstora">` : ''}<div class="m">${what}${guess}${state}</div></div>
       ${q.cands.map((c, ci) => { const ex = findExisting(c); return `<div class="cand">
-        ${c.thumb ? `<img src="${esc(c.thumb)}" alt="">` : '<div class="ph">♪</div>'}
+        ${c.thumb ? `<img src="${esc(c.thumb)}" data-cimg="${qi}:${ci}" alt="Omslag – tryck för att förstora">` : '<div class="ph">♪</div>'}
         <div><div class="t">${esc(c.title)}</div><div class="m">${esc(c.artist)} · ${esc([c.year, c.format, c.country].filter(Boolean).join(' · '))}</div>
           ${ex ? `<div class="m">Finns redan under ${ex.status === 'have' ? 'Har' : 'Vill ha'}</div>` : ''}
           <div class="btns"><button data-q="${qi}" data-c="${ci}" data-s="have" class="on">Har den</button><button data-q="${qi}" data-c="${ci}" data-s="want">Vill ha</button></div></div></div>`; }).join('')}
@@ -2901,7 +2916,34 @@ async function searchQueued(q) {
     return { cands: c };
   } catch (e) { return { cands: [], err: e }; }
 }
+/* Bild i stort format: ditt foto i "Att granska" eller Discogs omslag för en träff. Tryck för att stänga. */
+let imgViewUrl = '';
+function openImg(src, text = '') {
+  closeImg();
+  if (src instanceof Blob) src = imgViewUrl = URL.createObjectURL(src);
+  $('#imgView').innerHTML = `<img src="${esc(src)}" alt=""><div class="m">${esc(text)}${text ? '<br>' : ''}Tryck för att stänga</div>`;
+  $('#imgView').classList.add('open');
+}
+function closeImg() {
+  $('#imgView').classList.remove('open'); $('#imgView').innerHTML = '';
+  if (imgViewUrl) { URL.revokeObjectURL(imgViewUrl); imgViewUrl = ''; }
+}
+$('#imgView').addEventListener('click', closeImg);
+async function openQueueImg(q) {
+  // Bästa bilden som finns: fotot i 1024 px (nyare poster), fotot som sparats åt Gemini, annars den lilla bilden.
+  let blob = null;
+  for (const st of ['view', 'gem']) { blob = await photoDb.get(st, q.id).catch(() => null); if (blob) break; }
+  openImg(blob || q.img, blob ? 'Ditt foto' : 'Bara en liten bild finns sparad för den här (fotad före 2026-11-29).');
+}
 $('#queueBox').addEventListener('click', e => {
+  const qi = e.target.closest('[data-qimg]');
+  if (qi) { const q = scanQueue[+qi.dataset.qimg]; if (q) openQueueImg(q); return; }
+  const ci = e.target.closest('[data-cimg]');
+  if (ci) {
+    const [a, b] = ci.dataset.cimg.split(':').map(Number), c = scanQueue[a]?.cands[b];
+    if (c) openImg(c.cover || c.thumb, `${c.artist} – ${c.title}`);
+    return;
+  }
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.search == null) pendingQueueId = null;   // annat val i kön: glöm "Sök med text"
   if (b.dataset.del != null) { dropQueue(+b.dataset.del); renderQueue(); return; }
@@ -4054,6 +4096,7 @@ window.__checkPending = checkPending;
 
 /* ---------------- Bakåtknapp i appen ---------------- */
 window.__back = () => {
+  if ($('#imgView').classList.contains('open')) { closeImg(); return true; }
   if (npOpen()) { closeNp(); return true; }
   if ($('#logSheet').classList.contains('open')) { closeLog(); return true; }
   if (shopOpen()) { closeShop(); return true; }
