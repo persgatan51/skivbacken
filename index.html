@@ -1474,35 +1474,72 @@ const minYear = () => parseInt(cfg.aYear) || 0;
 // Träffar där Discogs saknar år visas alltid (annars försvann de helt). För album (master) är året
 // albumets första utgivningsår, inte pressningens.
 const yearOk = c => !minYear() || !c.year || c.year >= minYear();
-async function textPage(st) {
-  const j = await dg('/database/search', { [st.field || 'q']: st.q, type: st.type, per_page: 50, page: st.page, ...fmtP() });
-  st.pages = j.pagination?.pages || 1;
-  st.total = j.pagination?.items || 0;
+/* Fritextsökning. Söker på album (master) och utgåvor samtidigt, eftersom många skivor (äldre svenska LP,
+   singlar, lokala pressningar) bara finns som utgåva hos Discogs, utan album. Utgåvor vars album redan visas
+   tas bort, och bara en utgåva per album som saknas. Sedan sorteras träffarna efter hur väl artist och titel
+   stämmer med det man skrev (Discogs egen ordning lägger ofta samlingar och bootlegs först). */
+const CATNO_Q = /^[A-Z]{1,6}[ .-]?\d{2,7}[A-Z]?$/i;   // t.ex. "SKL 5251", "MNW 47P"
+const qToks = s => toks(String(s || '').replace(/ - /g, ' '));   // norm() kapar annars allt efter " - "
+function textScore(c, st) {
+  const want = [...new Set(qToks(st.q))]; if (!want.length) return 0;
+  const hay = st.field === 'artist' ? c.artist : st.field === 'release_title' ? c.title : c.artist + ' ' + c.title;
+  const got = qToks(hay); if (!got.length) return 0;
+  const gs = new Set(got), ws = new Set(want);
+  // Alla sökord ska finnas i träffen (viktigast), och träffen ska helst inte ha många ord utöver dem.
+  let s = 0.7 * want.filter(w => gs.has(w)).length / want.length + 0.3 * got.filter(w => ws.has(w)).length / got.length;
+  if (/^various/i.test(c.artist) && !ws.has('various')) s -= 0.15;   // samlingar efter artistens egna skivor
+  if (st.catno && c.catno && roNorm(c.catno) === roNorm(st.q)) s += 1;
+  return s;
+}
+// Bäst först. Lika bra (inom 0,05) behåller Discogs ordning, med album före utgåvor.
+function rankText(list, st) {
+  if (st.field === 'track') return list;   // låtnamnet syns inte i träffen; lita på Discogs
+  return list.map((c, i) => [c, Math.round(textScore(c, st) * 20), i]).sort((a, b) => b[1] - a[1] || a[2] - b[2]).map(x => x[0]);
+}
+async function textPage(st, type) {
+  const pages = type === 'master' ? st.pagesM : st.pagesR;
+  if (pages != null && st.page > pages) return [];
+  const j = await dg('/database/search', { [st.field || 'q']: st.q.replace(/ - /g, ' '), type, per_page: 50, page: st.page, ...fmtP() });
+  const p = j.pagination || {};
+  if (type === 'master') { st.pagesM = p.pages || 1; st.itemsM = p.items || 0; }
+  else { st.pagesR = p.pages || 1; st.itemsR = p.items || 0; }
   return (j.results || []).map(toCand);
+}
+// En sida album + en sida utgåvor (samtidigt), utan dubbletter av samma album, sorterade.
+async function textBatch(st) {
+  const first = st.page === 1 && st.catno;
+  const [m, r, cat] = await Promise.all([textPage(st, 'master'), textPage(st, 'release'),
+    first ? dg('/database/search', { catno: st.q, type: 'release', per_page: 20, ...fmtP() }).then(j => (j.results || []).map(toCand), () => []) : []]);
+  st.pages = Math.max(st.pagesM || 1, st.pagesR || 1);
+  st.total = (st.itemsM || 0) + (st.itemsR || 0);
+  const out = [];
+  for (const c of m) if (!st.mids.has(c.dId)) { st.mids.add(c.dId); out.push(c); }
+  for (const c of [...cat, ...r]) {
+    if (st.rids.has(c.dId)) continue;
+    st.rids.add(c.dId);
+    const k = c.masterId;
+    if (k && st.mids.has(k) && !cat.includes(c)) continue;   // albumet finns redan i listan
+    if (k) st.mids.add(k);
+    out.push(c);
+  }
+  return rankText(out, st);
 }
 async function findFromText(q) {
   const field = curWhat().v;
-  const st = textSearch = { q, field, type: 'master', page: 1 };
-  let res = await textPage(st);
-  // Få album (master): visa specifika utgåvor i stället.
-  if (res.length < 3) {
-    const st2 = { q, field, type: 'release', page: 1 };
-    const rel = await textPage(st2);
-    if (rel.length > res.length) { textSearch = st2; res = res.concat(rel); }
-  }
-  return fillYear(textSearch, res);
+  const st = textSearch = { q, field, page: 1, mids: new Set(), rids: new Set(), catno: field === 'q' && CATNO_Q.test(q.trim()) };
+  return fillYear(st, await textBatch(st));
 }
 async function moreFromText() {
   const st = textSearch; if (!st || st.page >= st.pages) return [];
   st.page++;
-  return fillYear(st, await textPage(st));
+  return fillYear(st, await textBatch(st));
 }
-// Med årsfilter: hämta fler sidor (högst 4 extra) tills minst 15 träffar klarar filtret.
+// Med årsfilter: hämta fler sidor (högst 3 extra) tills minst 15 träffar klarar filtret.
 async function fillYear(st, res) {
   let ok = res.filter(yearOk), extra = 0;
-  while (minYear() && ok.length < 15 && st.page < st.pages && extra < 4) {
+  while (minYear() && ok.length < 15 && st.page < st.pages && extra < 3) {
     st.page++; extra++;
-    ok = ok.concat((await textPage(st)).filter(yearOk));
+    ok = ok.concat((await textBatch(st)).filter(yearOk));
   }
   return ok;
 }
@@ -1657,7 +1694,7 @@ function showCands(cands, fromText = false) {
           <button data-i="${i}" data-s="have" class="${addDefault === 'have' ? 'on' : ''}">Har den</button>
           <button data-i="${i}" data-s="want" class="${addDefault === 'want' ? 'on' : ''}">Vill ha</button>`}</div>
       </div></div>`;
-  }).join('') + more + `<p class="note">${st ? `Visar ${cands.length}${filt ? ` (${filt})` : ''} av ${st.total} träffar i Discogs. ` : ''}Listan kommer från Discogs. "Master" är albumet i allmänhet, övriga rader är specifika utgåvor.</p>`;
+  }).join('') + more + `<p class="note">${st ? `Visar ${cands.length}${filt ? ` (${filt})` : ''}, bäst matchande först. ` : ''}Listan kommer från Discogs. "Master" är albumet i allmänhet, övriga rader är specifika utgåvor.</p>`;
 }
 $('#addResults').addEventListener('click', async e => {
   if (e.target.id === 'aMore') {
@@ -2012,8 +2049,13 @@ $('#btnImport').onclick = () => {
 };
 
 /* ---------------- Ändringslogg (nyast överst) ---------------- */
-const WEB_VERSION = '2026-11-29';
+const WEB_VERSION = '2026-11-29b';
 const CHANGELOG = [
+  { d: '2026-11-29', t: 'Bättre sökning med fritext', i: [
+    'Rättat: skivor som bara finns som enskild utgåva hos Discogs (t.ex. äldre svenska LP, singlar och lokala pressningar) kom sällan med när du sökte på en artist med många album. Nu söks album och utgåvor samtidigt.',
+    'Träffarna sorteras efter hur väl artist och titel stämmer med det du skrev, så att rätt skiva hamnar överst och samlingar längre ner. Samma album visas inte flera gånger.',
+    'Skriver du ett katalognummer (t.ex. "SKL 5251") söks det direkt och träffarna visas först.',
+    '"Artist - Titel" med bindestreck fungerar nu lika bra som utan.' ] },
   { d: '2026-11-29', t: 'Större bilder i "Att granska"', i: [
     'Ny: tryck på bilden i "Att granska" för att se den i stort format – både ditt foto och Discogs omslag för varje träff. Tryck igen (eller bakåt) för att stänga.',
     'Fotona sparas nu i bättre upplösning, så att du ser vilken skiva det var. Foton som redan låg i "Att granska" har oftast bara den lilla bilden kvar, men Discogs omslag går att förstora för alla.',
