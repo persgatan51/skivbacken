@@ -153,6 +153,13 @@
   #imgView.open{display:flex}
   #imgView img{max-width:100%;max-height:calc(100% - 50px);object-fit:contain;border-radius:8px}
   #imgView .m{margin-top:12px;text-align:center}
+  .sgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:4px;margin-top:10px}
+  .sgrid .sc{padding:8px 0;font-size:12px;font-variant-numeric:tabular-nums;border-radius:6px;min-width:0}
+  .sgrid .sc.on{background:var(--acc);border-color:var(--acc);color:#111;font-weight:700}
+  .sgrid .sc.sel{outline:2px solid var(--acc)}
+  .owngrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px}
+  .owngrid img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;cursor:zoom-in}
+  .btnl{display:block;text-align:center;border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--card);cursor:pointer}
   .scanbox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:8px 0;text-align:center}
   .scanbox .big{font-size:17px;font-weight:700;margin:6px 0}
   .log h3{margin:18px 0 2px;font-size:16px}
@@ -386,12 +393,16 @@ function persistRecs() {
   clearTimeout(bgSaveT); bgSaveT = 0;
   // Spotify-låtlistan (spTracks) är bara en cache och sparas inte, så att samlingen inte växer i onödan.
   if (LS.set('sh.recs', recs.map(({ spTracks, ...r }) => r))) return true;
+  warnFull();
+  return false;
+}
+// Fullt minne i telefonen: varna (högst en gång i minuten) och försök ta en backup direkt.
+function warnFull() {
   if (Date.now() - lastFullWarn > 60000) {
     lastFullWarn = Date.now();
     toast('Kunde inte spara i telefonen – minnet är fullt. Spara en backup nu under ⚙︎.', 7000);
     if (typeof driveSave === 'function') driveSave('auto');
   }
-  return false;
 }
 const saveRecs = (o = {}) => {
   if (o.bg) { if (!bgSaveT) bgSaveT = setTimeout(persistRecs, 10000); return; }
@@ -1225,8 +1236,9 @@ const photoDb = (() => {
   let p = null;
   const open = () => p || (p = new Promise((res, rej) => {
     // v2: 'view' = fotot i 1024 px för varje post i "Att granska", så att det kan visas i stort format.
-    const r = indexedDB.open('skivbacken', 2);
-    r.onupgradeneeded = () => { for (const s of ['jobs', 'gem', 'view']) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s); };
+    // v3: 'own' = egna foton av exemplaret (detaljvyn).
+    const r = indexedDB.open('skivbacken', 3);
+    r.onupgradeneeded = () => { for (const s of ['jobs', 'gem', 'view', 'own']) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s); };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   }).catch(e => { p = null; throw e; }));
   const run = async (store, mode, fn) => {
@@ -1478,7 +1490,14 @@ const yearOk = c => !minYear() || !c.year || c.year >= minYear();
    singlar, lokala pressningar) bara finns som utgåva hos Discogs, utan album. Utgåvor vars album redan visas
    tas bort, och bara en utgåva per album som saknas. Sedan sorteras träffarna efter hur väl artist och titel
    stämmer med det man skrev (Discogs egen ordning lägger ofta samlingar och bootlegs först). */
-const CATNO_Q = /^[A-Z]{1,6}[ .-]?\d{2,7}[A-Z]?$/i;   // t.ex. "SKL 5251", "MNW 47P"
+const CATNO_Q = /^([A-Z]{1,6})[ .-]?(\d{2,7})([A-Z]?)$/i;   // t.ex. "SKL 5251", "MNW 47P"
+// Ser texten ut som ett katalognummer? Versaler ("SKL 5251", "MNW 47P") räknas alltid. Med små bokstäver krävs
+// minst tre siffror som inte är ett årtal, så att "Prince 1999", "Abba 1974" och "Blur 13" söks som vanligt.
+function isCatnoQ(q) {
+  const m = q.trim().match(CATNO_Q); if (!m) return false;
+  if (m[1] === m[1].toUpperCase()) return true;
+  return m[2].length >= 3 && !(m[2].length === 4 && /^(19|20)\d\d$/.test(m[2]));
+}
 const qToks = s => toks(String(s || '').replace(/ - /g, ' '));   // norm() kapar annars allt efter " - "
 function textScore(c, st) {
   const want = [...new Set(qToks(st.q))]; if (!want.length) return 0;
@@ -1505,6 +1524,9 @@ async function textPage(st, type) {
   else { st.pagesR = p.pages || 1; st.itemsR = p.items || 0; }
   return (j.results || []).map(toCand);
 }
+// Albumrad byggd av en utgåva: samma artist, titel och omslag, men inget år, format eller katalognummer
+// (de gäller pressningen). Året och resten fylls i när skivan läggs till och albumet hämtas.
+const relToMaster = c => ({ ...c, dType: 'master', dId: c.masterId, year: null, format: '', label: '', country: '', catno: '' });
 // En sida album + en sida utgåvor (samtidigt), utan dubbletter av samma album, sorterade.
 async function textBatch(st) {
   const first = st.page === 1 && st.catno;
@@ -1520,13 +1542,16 @@ async function textBatch(st) {
     const k = c.masterId;
     if (k && st.mids.has(k) && !cat.includes(c)) continue;   // albumet finns redan i listan
     if (k) st.mids.add(k);
-    out.push(c);
+    // En utgåva vars album inte kommit med bland albumträffarna (artister med fler än 50 album): visa albumet
+    // i stället för just den pressningen, annars lades en slumpvis nypress till och albumet visades aldrig.
+    // Katalognummerträffar är däremot exakt den pressning man skrev, så de visas som utgåvor.
+    out.push(k && !cat.includes(c) ? relToMaster(c) : c);
   }
   return rankText(out, st);
 }
 async function findFromText(q) {
   const field = curWhat().v;
-  const st = textSearch = { q, field, page: 1, mids: new Set(), rids: new Set(), catno: field === 'q' && CATNO_Q.test(q.trim()) };
+  const st = textSearch = { q, field, page: 1, mids: new Set(), rids: new Set(), catno: field === 'q' && isCatnoQ(q) };
   return fillYear(st, await textBatch(st));
 }
 async function moreFromText() {
@@ -1650,9 +1675,12 @@ const YEARS = [0, 1960, 1970, 1980, 1990, 2000, 2010, 2020];
 $('#aWhat').innerHTML = WHATS.map(w => `<option value="${w.v}">${esc(w.label)}</option>`).join('');
 setWhat('q');
 // Byter man vad man söker på görs sökningen om direkt (med texten i sökfältet).
+// Kort fördröjning, så att man hinner byta flera gånger utan att varje val kostar Discogs-anrop.
+let whatT = 0;
 $('#aWhat').onchange = () => {
   setWhat($('#aWhat').value);
-  const q = $('#aq').value.trim(); if (q) runText(q);
+  clearTimeout(whatT);
+  whatT = setTimeout(() => { const q = $('#aq').value.trim(); if (q) runText(q); }, 400);
 };
 $('#aFmt').innerHTML = FMTS.map(f => `<option value="${f.v}">${esc(f.label)}</option>`).join('');
 $('#aYear').innerHTML = YEARS.map(y => `<option value="${y || ''}">${y ? 'Album från ' + y : 'Alla år'}</option>`).join('');
@@ -1758,13 +1786,16 @@ function drawDetail() {
       <p class="note">Sorteras under <b id="dSort"></b>${/^(the|a)\s/i.test(r.artist) || r.artist.trim().split(/\s+/).length < 2 ? '' : ' · <a href="#" id="dSortBtn">ändra</a>'}</p>
       <div class="valbox" id="dLoan"></div>
       <div class="valbox" id="dVal"></div>
+      ${r.status === 'have' ? '<div class="valbox" id="dOwn"></div>' : ''}
       <p class="note" id="dSp">${r.spotifyName ? 'Spotify: ' + esc(r.spotifyName) : sp ? '' : 'Spela öppnar en sökning i Spotify. Logga in på Spotify under ⚙︎ för att hamna direkt på albumet.'}</p>
       <div class="tracks" id="dTracks"><div class="msg"><span class="spin"></span>Hämtar låtlistan…</div></div>
       ${similarHtml(r)}
       <div class="actions">
         ${sp ? '<button id="dFix">Fel album i Spotify? Välj ett annat</button><div id="dAlts"></div>' : ''}
         ${r.dId ? `<button id="dDiscogs">Visa på Discogs</button>` : ''}
-        ${r.artist && !/^various/i.test(r.artist) ? `<button id="dMissing">Vad saknas av ${esc(r.artist)}?</button>` : ''}
+        ${r.artist && !/^various/i.test(r.artist) ? `<button id="dMissing">Vad saknas av ${esc(r.artist)}?${gaps[r.artist]?.tot ? ` (du har ${gaps[r.artist].have} av ${gaps[r.artist].tot})` : ''}</button>` : ''}
+        ${(() => { const p = parseCat(catOf(r)), lab = labelOf(r); const s = p && lab && seriesList().find(x => x.key === lab + '|' + p.pre);
+          return s ? `<button id="dSeries">Serien ${esc(seriesName(s))} (du har ${s.items.length})</button>` : ''; })()}
         <button class="danger" id="dDel">Ta bort</button>
       </div>
     </div>`;
@@ -1793,6 +1824,8 @@ function drawDetail() {
     recs = recs.filter(x => x !== r); markDeleted(r.id); saveRecs(); closeDetail(); render(); toast('Borttagen');
   };
   if ($('#dMissing')) $('#dMissing').onclick = () => { closeDetail(); openMissing(r.artist); };
+  if ($('#dSeries')) $('#dSeries').onclick = () => { const p = parseCat(catOf(r)); closeDetail(); openSeries(labelOf(r) + '|' + p.pre); };
+  if ($('#dOwn')) { drawOwnPhotos(r); $('#dOwn').onclick = e => { const i = e.target.closest('[data-own]'); if (i) openOwnPhoto(i.dataset.own); }; }
   if (r.tracks) drawTracks();
   drawLoan(r);
   drawValue(r);
@@ -2049,8 +2082,16 @@ $('#btnImport').onclick = () => {
 };
 
 /* ---------------- Ändringslogg (nyast överst) ---------------- */
-const WEB_VERSION = '2026-11-29b';
+const WEB_VERSION = '2026-11-30';
 const CHANGELOG = [
+  { d: '2026-11-30', t: 'Luckor, katalogserier, egna foton och säkrare sökning', i: [
+    'Ny: "Luckor i diskografin" under 📊. Alla artister du har minst tre skivor av, med hur många av deras album du har (t.ex. "9 av 14"). "Räkna alla" hämtar siffrorna från Discogs, och ett tryck på en artist visar vad som saknas.',
+    'Ny: "Katalogserier" under 📊. Skivor från samma skivbolag och serie (t.ex. Blue Note BLP) visas som en nummerrad där dina nummer är ifyllda. Tryck på en tom ruta för att se vilken skiva det är och lägga den på önskelistan. Finns även som knapp i skivans detaljvy.',
+    'Ny: "Foton av ditt exemplar" i detaljvyn. Fota signaturen, den färgade vinylen, skador eller prislappen. Fotona sparas bara i telefonen och ingår inte i backupen.',
+    'Rättat: söker du på en artist med väldigt många album visas albumet i stället för en slumpvis pressning (t.ex. en utländsk nypress).',
+    'Rättat: blir telefonens minne fullt varnar appen nu även för "Att granska", i stället för att fotona försvann tyst.',
+    'Rättat: sökningar som "Prince 1999" tolkas inte längre som katalognummer, och att byta "Sök på" flera gånger i rad kostar inte en Discogs-sökning per val.',
+    'Förbättrat: fotona i "Att granska" tar mindre minne, och en bild som håller på att öppnas dyker inte upp efter att du tryckt bakåt.' ] },
   { d: '2026-11-29', t: 'Bättre sökning med fritext', i: [
     'Rättat: skivor som bara finns som enskild utgåva hos Discogs (t.ex. äldre svenska LP, singlar och lokala pressningar) kom sällan med när du sökte på en artist med många album. Nu söks album och utgåvor samtidigt.',
     'Träffarna sorteras efter hur väl artist och titel stämmer med det du skrev, så att rätt skiva hamnar överst och samlingar längre ner. Samma album visas inte flera gånger.',
@@ -2219,7 +2260,8 @@ function native(call) {
 
 /* ---------------- Backup till Google Drive ---------------- */
 let scanQueue = LS.get('sh.queue', []);
-const saveQueue = () => { LS.set('sh.queue', scanQueue); autoBackup(); };
+// Misslyckas sparningen (fullt minne) varnas det, annars försvann "Att granska" tyst vid nästa start.
+const saveQueue = () => { if (!LS.set('sh.queue', scanQueue)) warnFull(); autoBackup(); };
 function backupJson() {
   const { ...c } = cfg;
   return JSON.stringify({ app: 'skivbacken', v: 3, saved: new Date().toISOString(),
@@ -2331,7 +2373,7 @@ function mergeBackup(data) {
     for (const p of data.worthHist) if (p && num(p.t) && num(p.v) && !have.has(today_(p.t))) h.push({ t: num(p.t), v: num(p.v), c: str(p.c, 3), n: num(p.n) || 0 });
     LS.set('sh.worthHist', h.sort((a, b) => a.t - b.t).slice(-400));
   }
-  LS.set('sh.deleted', deleted); LS.set('sh.artists', artistInfo); LS.set('sh.queue', scanQueue);
+  LS.set('sh.deleted', deleted); LS.set('sh.artists', artistInfo); if (!LS.set('sh.queue', scanQueue)) warnFull();
   saveCfg(); saveRecs(); render();
   return { added, merged, removed };
 }
@@ -2535,12 +2577,14 @@ function queuePhoto(res, img, retry = false) {
 async function queuePhotoSaved(res, file, retry = false, small = null, job = 0) {
   const q = queuePhoto(res, await photoThumb(small || file), retry);
   if (q && job) { q.job = job; saveQueue(); }
-  // Fotot i 1024 px, så att man kan trycka på den lilla bilden och se omslaget ordentligt.
-  if (q) { try { await photoDb.put('view', q.id, small || await shrinkBlob(file, 1024)); } catch (e) { console.log('photoDb', e); } }
-  if (q && cfg.gemini && !res.code && !res.info && (res.gemRetry || res.err)) {
-    try { await photoDb.put('gem', q.id, small || await shrinkBlob(file, 1024)); q.gem = true; saveQueue(); }
-    catch (e) { console.log('photoDb', e); }
-  }
+  if (!q) return q;
+  // Fotot i 1024 px, så att man kan trycka på den lilla bilden och se omslaget ordentligt. Det skalas ner en
+  // gång (kamerans bild är stor och tar mycket minne) och sparas på ett ställe; "Fråga Gemini igen" läser
+  // samma bild (q.gem är bara en flagga).
+  try {
+    await photoDb.put('view', q.id, small || await shrinkBlob(file, 1024));
+    if (cfg.gemini && !res.code && !res.info && (res.gemRetry || res.err)) { q.gem = true; saveQueue(); }
+  } catch (e) { console.log('photoDb', e); }
   return q;
 }
 function drawCov() {
@@ -2943,7 +2987,8 @@ async function searchQueued(q) {
   if (q.code) return searchBarcode(q.code);
   try {
     if (!q.guess && q.gem) {
-      const blob = await photoDb.get('gem', q.id).catch(() => null);
+      // Äldre poster har fotot under 'gem', nyare under 'view'.
+      const blob = await photoDb.get('gem', q.id).catch(() => null) || await photoDb.get('view', q.id).catch(() => null);
       if (blob) {
         let info;
         try { info = await geminiIdentify(await blobB64(blob)); }
@@ -2959,7 +3004,7 @@ async function searchQueued(q) {
   } catch (e) { return { cands: [], err: e }; }
 }
 /* Bild i stort format: ditt foto i "Att granska" eller Discogs omslag för en träff. Tryck för att stänga. */
-let imgViewUrl = '';
+let imgViewUrl = '', imgSeq = 0;
 function openImg(src, text = '') {
   closeImg();
   if (src instanceof Blob) src = imgViewUrl = URL.createObjectURL(src);
@@ -2967,15 +3012,18 @@ function openImg(src, text = '') {
   $('#imgView').classList.add('open');
 }
 function closeImg() {
+  imgSeq++;   // en bild som fortfarande läses in ska inte öppnas efter att man stängt eller gått bakåt
   $('#imgView').classList.remove('open'); $('#imgView').innerHTML = '';
   if (imgViewUrl) { URL.revokeObjectURL(imgViewUrl); imgViewUrl = ''; }
 }
 $('#imgView').addEventListener('click', closeImg);
 async function openQueueImg(q) {
   // Bästa bilden som finns: fotot i 1024 px (nyare poster), fotot som sparats åt Gemini, annars den lilla bilden.
+  const my = ++imgSeq;
   let blob = null;
   for (const st of ['view', 'gem']) { blob = await photoDb.get(st, q.id).catch(() => null); if (blob) break; }
-  openImg(blob || q.img, blob ? 'Ditt foto' : 'Bara en liten bild finns sparad för den här (fotad före 2026-11-29).');
+  if (my !== imgSeq || !$('#queueBox').isConnected || !$('#queueBox').offsetParent) return;   // man har gått vidare
+  openImg(blob || q.img, blob ? 'Ditt foto' : 'Bara den lilla bilden finns här. Det stora fotot sparas bara i telefonen där skivan fotades (och inte för poster fotade före 29 november).');
 }
 $('#queueBox').addEventListener('click', e => {
   const qi = e.target.closest('[data-qimg]');
@@ -3413,7 +3461,9 @@ const statsOpen = () => $('#statsSheet').classList.contains('open');
 const closeStats = () => $('#statsSheet').classList.remove('open');
 $('#statsSheet').addEventListener('click', e => {
   if (e.target.id === 'statsSheet') { closeStats(); return; }
-  if (tidyClick(e) || divClick(e) || invClick(e) || quizClick(e)) return;
+  if (gapsClick(e) || seriesClick(e) || tidyClick(e) || divClick(e) || invClick(e) || quizClick(e)) return;
+  if (e.target.closest('#stGaps')) { openGaps(); return; }
+  if (e.target.closest('#stSeries')) { openSeries(''); return; }
   if (e.target.closest('#stTidy')) { openTidy(); return; }
   if (e.target.closest('#stDivide')) { openDivide(); return; }
   if (e.target.closest('#stInv')) { openInv(); return; }
@@ -4008,6 +4058,7 @@ function openStats(focus) {
       <button id="stDivide">Avdelare för hyllan</button>
       <div class="split"><button id="stInv">📋 Inventering${inv ? ` (${have.filter(r => inv.seen[r.id]).length}/${have.length})` : ''}</button>
         <button id="stQuiz">🎯 Skivquiz</button></div>
+      <div class="split"><button id="stGaps">🧩 Luckor i diskografin</button><button id="stSeries">🔢 Katalogserier</button></div>
       ${want.length ? '<button id="stShare">Dela önskelistan</button>' : ''}</div>
     <div class="kpi" style="margin-top:8px"><span>Samlingens värde (${esc(condShort(cfg.cond || 'Very Good Plus (VG+)'))})</span><b>${total}</b>
       <span>${valued.length} av ${have.length} värderade</span>
@@ -4062,18 +4113,7 @@ async function openMissing(name) {
   $('#closeLog').onclick = closeLog;
   $('#logSheet').classList.add('open');
   try {
-    let items = missingCache.get(name);
-    if (!items) {
-      const id = await artistIdOf(name);
-      items = [];
-      for (let page = 1; page <= 3; page++) {
-        const j = await dg(`/artists/${id}/releases`, { sort: 'year', sort_order: 'asc', per_page: 100, page });
-        items.push(...(j.releases || []).filter(x => x.type === 'master' && (x.role || 'Main') === 'Main'));
-        if (!j.pagination || page >= j.pagination.pages) break;
-      }
-      missingCache.set(name, items);
-    }
-    drawMissing(name, items);
+    drawMissing(name, await fetchDisco(name));
   } catch (e) {
     if ($('#missBody')) $('#missBody').innerHTML = `<div class="msg">${esc(e.message)}</div>`;
   }
@@ -4085,6 +4125,7 @@ function drawMissing(name, items) {
   const hidden = new Set(LS.get('sh.missHide', []));
   const miss = items.filter(x => !owned(x) && !hidden.has(x.id));
   const have = items.length - miss.length;
+  saveGap(name, have, items.length);
   box.innerHTML = !items.length ? '<div class="msg">Discogs har inga album listade för artisten.</div>' : `
     <p class="note">${items.length} album och singlar där ${esc(name)} är huvudartist. Du har ${have}${hidden.size ? ' (dolda räknas som klara)' : ''}.</p>
     ${miss.map(x => `<div class="cand">
@@ -4106,6 +4147,291 @@ function drawMissing(name, items) {
   };
 }
 
+/* ---------------- Luckor i diskografin (översikt) ----------------
+   Alla artister med minst tre Har-skivor, med "9 av 14 album" när diskografin har hämtats. Räkningen sparas
+   (sh.gaps) så att översikten kan visas direkt; "Räkna alla" hämtar de som saknas, en artist i taget och
+   med Discogs vanliga gräns, och kan avbrytas genom att man lämnar vyn. Tryck på en artist för att se vad som saknas. */
+let gaps = LS.get('sh.gaps', {});   // { artist: { have, tot, at } }
+const gapsState = { run: 0, busy: '' };
+function saveGap(name, have, tot) { gaps[name] = { have, tot, at: Date.now() }; LS.set('sh.gaps', gaps); }
+const gapsOpen = () => statsOpen() && !!$('#gapsView');
+function gapArtists() {
+  return countBy(recs.filter(r => r.status === 'have'), r => /^various/i.test(r.artist) ? null : r.artist).filter(x => x[1] >= 3);
+}
+// Diskografin för en artist (masters där artisten är huvudartist), som i "Vad saknas".
+async function fetchDisco(name) {
+  let items = missingCache.get(name);
+  if (items) return items;
+  const id = await artistIdOf(name);
+  items = [];
+  for (let page = 1; page <= 3; page++) {
+    const j = await dg(`/artists/${id}/releases`, { sort: 'year', sort_order: 'asc', per_page: 100, page });
+    items.push(...(j.releases || []).filter(x => x.type === 'master' && (x.role || 'Main') === 'Main'));
+    if (!j.pagination || page >= j.pagination.pages) break;
+  }
+  missingCache.set(name, items);
+  return items;
+}
+function gapCount(name, items) {
+  const mine = recs.filter(r => r.artist === name);
+  const hidden = new Set(LS.get('sh.missHide', []));
+  const have = items.filter(x => hidden.has(x.id) || mine.some(r => r.masterId === x.id || (r.dType === 'master' && r.dId === x.id) || norm(r.title) === norm(x.title))).length;
+  saveGap(name, have, items.length);
+}
+function openGaps() {
+  const list = gapArtists();
+  const rows = list.map(([a, n]) => {
+    const g = gaps[a];
+    const right = g ? (g.tot ? `<b>${g.have} av ${g.tot}</b><div class="m">${g.tot - g.have ? `${g.tot - g.have} saknas` : 'komplett 🎉'}</div>` : '–')
+      : `<div class="m">${n} skivor</div>`;
+    return { a, g, html: `<div class="ri" data-gap="${esc(a)}"><div class="ph" style="font-size:13px;font-weight:700">${n}</div>
+      <div style="min-width:0"><div class="t" style="margin:0">${esc(a)}</div>
+        ${g?.tot ? `<div class="bars" style="display:block;margin-top:4px"><div class="tr0"><div class="br" style="width:${(100 * g.have / g.tot).toFixed(1)}%"></div></div></div>` : ''}</div>
+      <div class="x">${right}</div></div>` };
+  });
+  // Färst luckor först (närmast komplett), sedan de som inte räknats än; annars flest skivor först.
+  const left = x => x.g?.tot ? x.g.tot - x.g.have : Infinity;
+  rows.sort((x, y) => left(x) - left(y) || 0);
+  const panel = $('#statsSheet .panel'), keep = gapsOpen() ? panel.scrollTop : 0;
+  const todo = list.filter(([a]) => !gaps[a]).length;
+  $('#statsBody').innerHTML = `<div id="gapsView">
+    <div class="row"><button id="tidyBack">‹ Statistik</button><h2 style="flex:1;text-align:center">Luckor</h2><button id="closeStats">Stäng</button></div>
+    <p class="note">Artister du har minst tre skivor av, och hur många av deras album (där de är huvudartist enligt Discogs) du har.
+      Tryck på en artist för att se vad som saknas och lägga det på önskelistan.</p>
+    ${list.length ? `<div class="actions"><button id="gapsAll" ${gapsState.busy ? 'disabled' : ''}>${gapsState.busy ? `<span class="spin"></span>${esc(gapsState.busy)}`
+      : todo ? `Räkna alla (${todo} kvar, ca ${Math.ceil(todo * 2.5 / 50) || 1} min)` : 'Räkna om alla'}</button></div>` : ''}
+    <div class="rlist" style="margin-top:10px">${rows.map(x => x.html).join('') || '<p class="msg">Ingen artist med tre skivor eller fler än.</p>'}</div>
+  </div>`;
+  $('#statsSheet').classList.add('open');
+  panel.scrollTop = keep;
+}
+async function gapsAll() {
+  const my = ++gapsState.run;
+  const redo = !gapArtists().some(([a]) => !gaps[a]);
+  const list = gapArtists().filter(([a]) => redo || !gaps[a]);
+  let done = 0, err = '';
+  fgBusy++;
+  try {
+    for (const [a] of list) {
+      if (my !== gapsState.run || !gapsOpen()) break;   // man har lämnat vyn
+      gapsState.busy = `Räknar ${++done} av ${list.length}: ${a}`; openGaps();
+      try { if (redo) missingCache.delete(a); gapCount(a, await fetchDisco(a)); }
+      catch (e) { if (e.status === 429 || e.net || e.status === 401) { err = e.message; break; } }   // annars nästa artist
+    }
+  } finally { fgDone(); if (my === gapsState.run) gapsState.busy = ''; }
+  if (gapsOpen()) openGaps();
+  if (err) toast(err, 4000);
+}
+function gapsClick(e) {
+  if (!gapsOpen()) return false;
+  if (e.target.closest('#gapsAll')) { if (!gapsState.busy) gapsAll(); return true; }
+  const g = e.target.closest('[data-gap]');
+  if (g) { gapsState.run++; gapsState.busy = ''; openMissing(g.dataset.gap); return true; }
+  if (e.target.closest('#tidyBack,#closeStats')) gapsState.run++;
+  return false;
+}
+
+/* ---------------- Katalogserier ----------------
+   Samlare jagar ofta en skivbolagsserie (Blue Note 4000, ECM 1000, Sonet SLP). Katalognumren i samlingen delas
+   upp i skivbolag + prefix + nummer. En serie visas som en nummerrad: dina nummer ifyllda, luckorna tryckbara.
+   Tryck på en lucka så söks numret hos Discogs, och träffen kan läggas på önskelistan. */
+let seriesCfg = LS.get('sh.series', {});   // { nyckel: { from, to } }
+const seriesState = { key: '', n: null, hits: null, busy: false, seq: 0 };
+const seriesOpen = () => statsOpen() && !!$('#seriesView');
+// Katalognumret för en skiva: utgåvans, eller (för album med vald pressning) sista delen av relLabel.
+function catOf(r) {
+  if (r.catno) return r.catno;
+  if (r.rid && r.relLabel) { const x = r.relLabel.split(' · ').pop(); if (/[A-Z]/i.test(x) && /\d/.test(x)) return x; }
+  return '';
+}
+// "BLP 4003" → { pre: 'BLP', num: 4003, w: 4 }. Bara första numret om det finns flera ("BLP 4003, BST 84003").
+function parseCat(c) {
+  const m = String(c || '').split(/[,;/]/)[0].trim().toUpperCase().match(/^([A-Z][A-Z .\-]{0,9}?)[ .\-]*(\d{1,6})(?!\d)/);
+  if (!m) return null;
+  const pre = m[1].replace(/[^A-Z]/g, ''); if (!pre) return null;
+  return { pre, num: +m[2], w: m[2].length, raw: m[1].trim().replace(/[ .\-]+$/, '') };
+}
+function seriesList() {
+  const g = new Map();
+  for (const r of recs) {
+    if (r.status !== 'have') continue;
+    const lab = labelOf(r), p = parseCat(catOf(r));
+    if (!lab || !p) continue;
+    const key = lab + '|' + p.pre;
+    if (!g.has(key)) g.set(key, { key, label: lab, pre: p.pre, raw: p.raw, items: [] });
+    g.get(key).items.push({ r, num: p.num, w: p.w });
+  }
+  return [...g.values()].filter(s => s.items.length >= 2).sort((a, b) => b.items.length - a.items.length || cmpSv(a.label, b.label));
+}
+const seriesName = s => `${s.label} ${s.raw}`;
+function seriesRange(s) {
+  const nums = s.items.map(x => x.num), lo = Math.min(...nums), hi = Math.max(...nums);
+  const c = seriesCfg[s.key] || {};
+  let from = c.from ?? lo, to = c.to ?? hi;
+  if (to < from) [from, to] = [to, from];
+  if (to - from > 399) to = from + 399;   // högst 400 rutor
+  return { from, to, lo, hi };
+}
+// Hur numret skrivs: med inledande nollor om dina skivor har det ("MNW 05").
+function seriesNum(s, n) {
+  const w = Math.max(...s.items.filter(x => String(x.num).length < x.w).map(x => x.w), 0);
+  return w ? String(n).padStart(w, '0') : String(n);
+}
+function openSeries(key) {
+  if (key !== undefined && key !== seriesState.key) { seriesState.key = key; seriesState.n = null; seriesState.hits = null; }
+  const all = seriesList(), s = all.find(x => x.key === seriesState.key);
+  const panel = $('#statsSheet .panel'), keep = seriesOpen() ? panel.scrollTop : 0;
+  let body;
+  if (!s) {
+    seriesState.key = '';
+    body = `<p class="note">Serier i samlingen: samma skivbolag och samma prefix i katalognumret, med minst två skivor.
+      Katalognumret finns för skivor som lagts till som en viss utgåva (eller där du valt pressning).</p>
+      <div class="rlist" style="margin-top:10px">${all.map(x => { const r = seriesRange(x);
+        return `<div class="ri" data-series="${esc(x.key)}"><div class="ph" style="font-size:12px;font-weight:700">${esc(x.pre.slice(0, 4))}</div>
+          <div style="min-width:0"><div class="t" style="margin:0">${esc(seriesName(x))}</div><div class="m">${esc(seriesNum(x, r.lo))} – ${esc(seriesNum(x, r.hi))}</div></div>
+          <div class="x"><b>${x.items.length}</b><div class="m">skivor</div></div></div>`; }).join('')
+        || '<p class="msg">Inga serier än. Det behövs minst två skivor med samma skivbolag och prefix i katalognumret.</p>'}</div>`;
+  } else {
+    const { from, to } = seriesRange(s);
+    const own = new Map(); for (const x of s.items) if (!own.has(x.num)) own.set(x.num, x.r);
+    const inRange = s.items.filter(x => x.num >= from && x.num <= to).length;
+    const cells = []; for (let n = from; n <= to; n++) {
+      const r = own.get(n);
+      cells.push(r ? `<button class="sc on" data-sown="${esc(r.id)}" title="${esc(r.artist + ' – ' + r.title)}">${String(n).length > 5 ? String(n).slice(-4) : n}</button>`
+        : `<button class="sc${seriesState.n === n ? ' sel' : ''}" data-sn="${n}">${String(n).length > 5 ? String(n).slice(-4) : n}</button>`);
+    }
+    body = `<p class="note"><b>${esc(seriesName(s))}</b>: du har ${inRange} av ${to - from + 1} nummer i intervallet. Gula rutor har du – tryck för att öppna.
+      Tryck på en tom ruta för att se vilken skiva det är.</p>
+      <div class="inl"><label class="m" style="white-space:nowrap">Från</label><input id="seFrom" type="number" inputmode="numeric" value="${from}">
+        <label class="m">till</label><input id="seTo" type="number" inputmode="numeric" value="${to}"></div>
+      <div class="sgrid">${cells.join('')}</div>
+      <div id="seHit">${seriesHitHtml(s)}</div>
+      <div class="actions"><button id="seList">‹ Alla serier</button></div>`;
+  }
+  $('#statsBody').innerHTML = `<div id="seriesView">
+    <div class="row"><button id="tidyBack">‹ Statistik</button><h2 style="flex:1;text-align:center">Katalogserier</h2><button id="closeStats">Stäng</button></div>
+    ${body}</div>`;
+  $('#statsSheet').classList.add('open');
+  panel.scrollTop = keep;
+}
+function seriesHitHtml(s) {
+  const st = seriesState; if (st.n == null) return '';
+  const name = `${s.raw} ${seriesNum(s, st.n)}`;
+  if (st.busy) return `<div class="msg"><span class="spin"></span>Söker ${esc(name)} hos Discogs…</div>`;
+  if (typeof st.hits === 'string') return `<div class="msg">${esc(st.hits)}</div>`;
+  if (!st.hits?.length) return `<div class="msg">Hittade inget med katalognummer ${esc(name)} på ${esc(s.label)}. Numret kanske inte användes.</div>`;
+  return `<h3>${esc(name)}</h3>` + st.hits.map((c, i) => { const ex = findExisting(c); return `<div class="cand">
+    ${c.thumb ? `<img src="${esc(c.thumb)}" alt="" loading="lazy">` : '<div class="ph">♪</div>'}
+    <div><div class="t">${esc(c.title)}</div><div class="m">${esc(c.artist)} · ${esc([c.year, c.format, c.country, c.catno].filter(Boolean).join(' · '))}</div>
+      ${ex ? `<div class="m">Finns redan under ${ex.status === 'have' ? 'Har' : 'Vill ha'}</div>` : `<div class="btns">
+        <button data-sadd="${i}" data-s="want">Vill ha</button><button data-sadd="${i}" data-s="have">Har den</button></div>`}</div></div>`; }).join('');
+}
+async function seriesLookup(s, n) {
+  const my = ++seriesState.seq;
+  Object.assign(seriesState, { n, hits: null, busy: true });
+  openSeries();
+  const want = roNorm(s.pre + n), want2 = roNorm(s.pre + seriesNum(s, n));
+  try {
+    const res = (await dgSearchR({ catno: `${s.raw} ${seriesNum(s, n)}`, label: s.label, type: 'release', per_page: 25 })).map(toCand);
+    // Exakt rätt nummer (inte 4003 när man sökte 400), en rad per album, vinyl först.
+    const exact = res.filter(c => { const k = roNorm(String(c.catno).split(/[,;/]/)[0]); return k === want || k === want2; });
+    const seen = new Set(), out = [];
+    for (const c of (exact.length ? exact : res.slice(0, 3))) { const k = c.masterId || 'r' + c.dId; if (!seen.has(k)) { seen.add(k); out.push(c); } }
+    if (my === seriesState.seq) seriesState.hits = out.slice(0, 4);
+  } catch (e) { if (my === seriesState.seq) seriesState.hits = e.message; }
+  if (my !== seriesState.seq) return;
+  seriesState.busy = false;
+  if (seriesOpen()) { $('#seHit').innerHTML = seriesHitHtml(s); $('#seHit').scrollIntoView({ block: 'nearest' }); }
+}
+function seriesClick(e) {
+  if (!seriesOpen()) return false;
+  const s = seriesList().find(x => x.key === seriesState.key);
+  const sr = e.target.closest('[data-series]'); if (sr) { openSeries(sr.dataset.series); return true; }
+  if (e.target.closest('#seList')) { seriesState.seq++; openSeries(''); return true; }
+  const o = e.target.closest('[data-sown]'); if (o) { closeStats(); openDetail(o.dataset.sown); return true; }
+  const c = e.target.closest('[data-sn]'); if (c && s) { seriesLookup(s, +c.dataset.sn); return true; }
+  const a = e.target.closest('[data-sadd]');
+  if (a && s && Array.isArray(seriesState.hits)) {
+    const cand = seriesState.hits[+a.dataset.sadd]; if (!cand) return true;
+    const rec = addRecFromCand(cand, a.dataset.s); render(); setTimeout(resolveArtists, 1500);
+    toast(rec.status === 'have' ? `${rec.title} ligger nu i hyllan` : `${rec.title} ligger på önskelistan`);
+    if (rec.status === 'have') { seriesState.n = null; openSeries(); } else $('#seHit').innerHTML = seriesHitHtml(s);
+    return true;
+  }
+  if (e.target.closest('#tidyBack,#closeStats')) seriesState.seq++;
+  return false;
+}
+$('#statsSheet').addEventListener('change', e => {
+  if (e.target.id !== 'seFrom' && e.target.id !== 'seTo') return;
+  const s = seriesList().find(x => x.key === seriesState.key); if (!s) return;
+  const v = Math.round(+e.target.value), r = seriesRange(s);
+  const c = seriesCfg[s.key] = { from: r.from, to: r.to };
+  if (Number.isFinite(v) && v >= 0) c[e.target.id === 'seFrom' ? 'from' : 'to'] = v;
+  if (c.from === r.lo && c.to === r.hi) delete seriesCfg[s.key];
+  LS.set('sh.series', seriesCfg);
+  setTimeout(openSeries);
+});
+
+/* ---------------- Foton av ditt exemplar ----------------
+   Egna bilder per skiva (signatur, färgad vinyl, skador, prislapp) i detaljvyn. Sparas i telefonens bilddatabas
+   (IndexedDB, butiken 'own', nyckel "skivans id/löpnummer") i högst 1600 px. De ingår inte i backupen. */
+const OWN_MAX = 12;
+async function ownKeys(id) { try { return (await photoDb.keys('own')).filter(k => String(k).startsWith(id + '/')).sort(); } catch { return []; } }
+async function drawOwnPhotos(r) {
+  const box = $('#dOwn'); if (!box) return;
+  const keys = await ownKeys(r.id);
+  if (cur !== r || !$('#dOwn')) return;
+  const urls = [];
+  for (const k of keys) { const b = await photoDb.get('own', k).catch(() => null); if (b) urls.push([k, URL.createObjectURL(b)]); }
+  if (cur !== r || !$('#dOwn')) { urls.forEach(u => URL.revokeObjectURL(u[1])); return; }
+  (box._urls || []).forEach(u => URL.revokeObjectURL(u)); box._urls = urls.map(u => u[1]);
+  box.innerHTML = `<div class="m">Foton av ditt exemplar</div>
+    ${urls.length ? `<div class="owngrid">${urls.map(([k, u]) => `<img src="${u}" data-own="${esc(k)}" alt="Ditt foto – tryck för att förstora">`).join('')}</div>` : ''}
+    <div class="split" style="margin-top:8px">
+      <label class="btnl">📷 Fota<input id="ownCam" type="file" accept="image/*" capture="environment" hidden></label>
+      <label class="btnl">🖼 Välj bild<input id="ownPick" type="file" accept="image/*" hidden></label></div>
+    <p class="note" style="margin:6px 0 0">${urls.length ? 'Tryck på en bild för att se den stort eller ta bort den. ' : 'T.ex. signatur, färgad vinyl, skador eller prislapp. '}Fotona sparas bara i den här telefonen och ingår inte i backupen.</p>`;
+  for (const id of ['ownCam', 'ownPick']) {
+    const inp = $('#' + id);
+    inp.onclick = () => LS.set('sh.ownFor', { id: r.id, at: Date.now() });   // om Android stänger appen medan kameran är öppen
+    inp.onchange = () => { const f = inp.files[0]; inp.value = ''; if (f) addOwnPhoto(r.id, f); };
+  }
+}
+// Öppnas en annan kamera/filväljare i appen gäller fotot inte längre ett eget foto av en skiva.
+document.addEventListener('click', e => {
+  const i = e.target.closest('input[type=file]');
+  if (i && i.id !== 'ownCam' && i.id !== 'ownPick') LS.set('sh.ownFor', null);
+}, true);
+async function addOwnPhoto(id, file) {
+  LS.set('sh.ownFor', null);
+  try {
+    const keys = await ownKeys(id);
+    if (keys.length >= OWN_MAX) { toast(`Högst ${OWN_MAX} foton per skiva.`); return; }
+    file = new Blob([await file.arrayBuffer()], { type: file.type || 'image/jpeg' });   // skalet raderar kamerans fil
+    await photoDb.put('own', `${id}/${Date.now().toString(36)}`, await shrinkBlob(file, 1600));
+    toast('Fotot är sparat');
+  } catch (e) { console.log('own', e); toast('Kunde inte spara fotot i telefonen.'); }
+  if (cur?.id === id) drawOwnPhotos(cur);
+}
+// Öppna ett eget foto i stort format, med knapp för att ta bort det.
+async function openOwnPhoto(k) {
+  const b = await photoDb.get('own', k).catch(() => null); if (!b) return;
+  openImg(b, '');
+  const m = $('#imgView .m');
+  if (m) m.innerHTML = `<button id="ownDel" class="danger" style="margin-bottom:8px">Ta bort fotot</button><br>Tryck för att stänga`;
+  const d = $('#ownDel');
+  if (d) d.onclick = async e => {
+    e.stopPropagation();
+    if (!d.dataset.sure) { d.dataset.sure = 1; d.textContent = 'Tryck igen för att ta bort'; return; }
+    await photoDb.del('own', k).catch(() => {}); closeImg(); toast('Fotot är borttaget');
+    if (cur) drawOwnPhotos(cur);
+  };
+}
+// Foton för skivor som tagits bort försvinner också (bara de som finns i borttagningslistan).
+async function cleanOwnPhotos() {
+  try { for (const k of await photoDb.keys('own')) { const id = String(k).split('/')[0]; if (deleted[id] && !recs.some(r => r.id === id)) await photoDb.del('own', k); } } catch {}
+}
+
 /* ---------------- Foto eller backup som blev kvar när Android stängde appen ---------------- */
 // Om telefonen stängde appen medan kameran eller filväljaren var öppen tar skalet hand om resultatet
 // och lämnar över det här när appen startat igen (kräver Android-skal v4).
@@ -4115,7 +4441,11 @@ async function checkPending() {
   pendingBusy = true;
   try {
     const p = JSON.parse(await native(id => App.takePending(id)) || '{}');
-    if (p.type === 'photo' && p.data) {
+    const own = LS.get('sh.ownFor', null);
+    if (p.type === 'photo' && p.data && own && Date.now() - own.at < 30 * 60000 && recs.some(r => r.id === own.id)) {
+      // Fotot togs för "Foton av ditt exemplar", inte för att lägga till en ny skiva.
+      await addOwnPhoto(own.id, b64Blob(p.data)); openDetail(own.id);
+    } else if (p.type === 'photo' && p.data) {
       const blob = b64Blob(p.data);
       toast('Fortsätter med fotot du tog');
       // Var snabbläget igång fortsätter det där, annars som ett vanligt foto.
@@ -4138,10 +4468,13 @@ window.__checkPending = checkPending;
 
 /* ---------------- Bakåtknapp i appen ---------------- */
 window.__back = () => {
+  imgSeq++;   // en bild som håller på att läsas in ska inte dyka upp efter bakåt
   if ($('#imgView').classList.contains('open')) { closeImg(); return true; }
   if (npOpen()) { closeNp(); return true; }
   if ($('#logSheet').classList.contains('open')) { closeLog(); return true; }
   if (shopOpen()) { closeShop(); return true; }
+  if (seriesOpen()) { seriesState.seq++; if (seriesState.key) openSeries(''); else openStats(); return true; }
+  if (gapsOpen()) { gapsState.run++; gapsState.busy = ''; openStats(); return true; }
   if (statsOpen()) { closeStats(); return true; }
   if ($('#settings').classList.contains('open')) { closeSettings(); return true; }
   if ($('#detail').classList.contains('open')) { closeDetail(); return true; }
@@ -4176,7 +4509,7 @@ window.__back = () => {
   resolveArtists();
   checkPending();
   setTimeout(bkWarn, 4000);   // automatisk backup som inte fungerar
-  resumeCov().then(cleanGemPhotos);
+  resumeCov().then(cleanGemPhotos).then(cleanOwnPhotos);
 })();
 </script>
 </body>
