@@ -37,9 +37,11 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.util.concurrent.Executors
 
 /**
@@ -58,7 +60,9 @@ import java.util.concurrent.Executors
  *  - att appen laddar om sidan i stället för att stängas om WebViews ritprocess kraschar,
  *  - App.print(): skriver ut en HTML-sida med telefonens utskriftstjänst eller som PDF (v8),
  *  - genvägar på appikonen (res/xml/shortcuts.xml), som öppnar t.ex. butiksläget direkt (v8),
- *  - App.keepAwake(): håller skärmen tänd medan "Nu spelas" visas (v9).
+ *  - App.keepAwake(): håller skärmen tänd medan "Nu spelas" visas (v9),
+ *  - App.fileCreate/fileWrite/fileClose och fileOpen/fileReadLine: en egen fil (t.ex. foton av exemplaren)
+ *    som skrivs och läses rad för rad, utan att backupfilen byts (v10).
  *
  * Bryggan App.* svarar bara när sidan som visas är webbappen (inte t.ex. Spotifys inloggningssidor).
  */
@@ -71,6 +75,8 @@ class MainActivity : Activity() {
         const val REQ_SAVE = 43
         const val REQ_OPEN = 44
         const val REQ_PHOTO = 45
+        const val REQ_FILE_NEW = 46   // App.fileCreate
+        const val REQ_FILE_OPEN = 47  // App.fileOpen
         // Sidor som ska visas inne i appen (Spotify-inloggningen). Allt annat öppnas utanför.
         val INSIDE = setOf(HOST, "accounts.spotify.com", "challenge.spotify.com", "accounts.scdn.co")
     }
@@ -88,6 +94,10 @@ class MainActivity : Activity() {
     private var pendingPhotoMax = 3000
     private var pendingPhotoScan = false   // captureScan (v7): läs av i telefonen och svara med liten bild
     private var camUri: Uri? = null
+    // App.fileCreate/fileOpen: väntande anrop och filen som skrivs eller läses just nu.
+    private var pendingFileId: String? = null
+    @Volatile private var fileOut: OutputStream? = null
+    @Volatile private var fileIn: BufferedReader? = null
     // Värd för sidan som visas just nu. Bryggan används bara när det är webbappen.
     @Volatile private var pageHost: String? = null
     // Genväg från appikonen (skivbacken://go/shop) som webbappen ska öppna när sidan är laddad.
@@ -182,6 +192,7 @@ class MainActivity : Activity() {
         // Samma sak för backupen: sidan som väntade på svaret finns inte längre (ritprocessen kraschade medan
         // filväljaren var öppen). Utan id går resultatet via setPending, som den nya sidan hämtar vid start.
         pendingSaveId = null; pendingSaveJson = null; pendingOpenId = null; pendingPhotoId = null
+        pendingFileId = null; closeFiles()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)   // "Nu spelas" får slå på den igen
         web = WebView(this)
         setContentView(web)
@@ -265,6 +276,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_SAVE || requestCode == REQ_OPEN) { onBackupResult(requestCode, resultCode, data); return }
         if (requestCode == REQ_PHOTO) { onCaptureResult(resultCode); return }
+        if (requestCode == REQ_FILE_NEW || requestCode == REQ_FILE_OPEN) { onFileResult(requestCode, resultCode, data); return }
         if (requestCode != REQ_FILE) return
         val cb = fileCallback
         if (cb == null) {
@@ -520,11 +532,38 @@ class MainActivity : Activity() {
         }
     }
 
+    /* ---------- Egen fil (v10): skrivs och läses rad för rad, t.ex. foton av exemplaren ----------
+     * Backupfilen (backupUri) påverkas inte. Startades appen om medan filväljaren var öppen finns ingen
+     * som väntar på svaret, och då görs ingenting (man får trycka igen). */
+    private fun closeFiles() {
+        try { fileOut?.close() } catch (_: Exception) {}
+        try { fileIn?.close() } catch (_: Exception) {}
+        fileOut = null; fileIn = null
+    }
+    private fun onFileResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val id = pendingFileId ?: return
+        pendingFileId = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) { reply(id, false, "cancel"); return }
+        worker.execute {
+            try {
+                closeFiles()
+                if (requestCode == REQ_FILE_NEW) {
+                    fileOut = (try { contentResolver.openOutputStream(uri, "wt") } catch (_: Exception) { null })
+                        ?: contentResolver.openOutputStream(uri, "w") ?: throw Exception("Kan inte skriva filen")
+                } else {
+                    fileIn = contentResolver.openInputStream(uri)?.bufferedReader() ?: throw Exception("Kan inte läsa filen")
+                }
+                reply(id, true, nameOf(uri))
+            } catch (e: Exception) { closeFiles(); reply(id, false, "Kunde inte öppna filen: ${e.message}") }
+        }
+    }
+
     inner class Bridge {
         // Bara webbappen får använda bryggan, inte andra sidor som visas i appen (t.ex. Spotifys inloggning).
         private fun trusted() = pageHost == HOST
 
-        @JavascriptInterface fun version(): String = if (trusted()) "9" else "0"
+        @JavascriptInterface fun version(): String = if (trusted()) "10" else "0"
 
         /** mode: "auto" = bara om en fil redan är vald, "save" = samma fil som förut (annars välj), "pick" = välj ny plats. */
         @JavascriptInterface fun saveBackup(json: String, id: String, mode: String) {
@@ -601,6 +640,53 @@ class MainActivity : Activity() {
         /** Skriver ut en HTML-sida (t.ex. etiketter till hyllans avdelare) med telefonens utskriftstjänst (v8). */
         @JavascriptInterface fun print(html: String, title: String) {
             if (trusted()) runOnUiThread { printHtml(html, title.take(60)) }
+        }
+        /** Ny fil att skriva till (v10). Svarar med filnamnet. */
+        @JavascriptInterface fun fileCreate(name: String, id: String) {
+            if (!trusted()) return
+            runOnUiThread {
+                pendingFileId = id
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/json").putExtra(Intent.EXTRA_TITLE, name.take(80))
+                try { startActivityForResult(intent, REQ_FILE_NEW) }
+                catch (_: Exception) { pendingFileId = null; reply(id, false, "Kunde inte öppna filväljaren") }
+            }
+        }
+        /** Lägger till text i filen från fileCreate. Svarar "" om det gick, annars felet. */
+        @JavascriptInterface fun fileWrite(text: String): String {
+            if (!trusted()) return "Inte tillåtet"
+            val out = fileOut ?: return "Ingen fil är öppen"
+            return try { out.write(text.toByteArray()); "" } catch (e: Exception) { e.message ?: "Kunde inte skriva" }
+        }
+        /** Stänger filen (både skriv- och läsfil). Svarar "" om det gick, annars felet. */
+        @JavascriptInterface fun fileClose(): String {
+            if (!trusted()) return ""
+            // Skrivfilen stängs för sig: på t.ex. Drive är det först då filen sparas, och då kan det bli fel.
+            val out = fileOut; fileOut = null
+            val res = try { out?.close(); "" } catch (e: Exception) { e.message ?: "Kunde inte spara" }
+            closeFiles()
+            return res
+        }
+        /** Välj en fil att läsa rad för rad (v10). Bara läsrätt; backupfilen byts inte. */
+        @JavascriptInterface fun fileOpen(id: String) {
+            if (!trusted()) return
+            runOnUiThread {
+                pendingFileId = id
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+                try { startActivityForResult(intent, REQ_FILE_OPEN) }
+                catch (_: Exception) { pendingFileId = null; reply(id, false, "Kunde inte öppna filväljaren") }
+            }
+        }
+        /** Nästa rad som inte är tom, eller "" när filen är slut. */
+        @JavascriptInterface fun fileReadLine(): String {
+            if (!trusted()) return ""
+            val r = fileIn ?: return ""
+            return try {
+                var line = r.readLine()
+                while (line != null && line.isBlank()) line = r.readLine()
+                line ?: ""
+            } catch (_: Exception) { "" }
         }
         /** Håller skärmen tänd medan "Nu spelas" visas (v9). */
         @JavascriptInterface fun keepAwake(on: Boolean) {
