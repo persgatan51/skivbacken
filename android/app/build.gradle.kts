@@ -37,6 +37,12 @@ android {
         }
     }
 
+    // Ett bygge som inte är felsökningsbart kör annars "lintVital", som laddar ner ett 50-tal extra paket
+    // varje gång (och fallerar när Maven svarar "för många anrop"). Appen har inga lint-regler som behövs.
+    lint {
+        checkReleaseBuilds = false
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
