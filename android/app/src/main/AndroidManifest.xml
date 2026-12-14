@@ -5,12 +5,14 @@
     <!-- "Nu spelas" vibrerar när det är dags att vända skivan. -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- allowBackup="false": Androids egen molnbackup ska inte få med nycklarna (Discogs, Gemini, Spotify) i
+         appens data. Samlingen säkras med appens egen backupfil (⚙︎ → Backup). -->
     <application
         android:label="Skivbacken"
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-        android:allowBackup="true">
+        android:allowBackup="false">
 
         <activity
             android:name=".MainActivity"

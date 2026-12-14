@@ -30,6 +30,10 @@ android {
     buildTypes {
         getByName("debug") {
             signingConfig = signingConfigs.getByName("debug")
+            // Inte felsökningsbar: annars kan vem som helst med telefonen och en dator (USB-felsökning) läsa
+            // appens data, t.ex. nycklarna, via chrome://inspect. Samma signering och applicationId, så
+            // uppdateringen installeras ovanpå som vanligt.
+            isDebuggable = false
         }
     }
 

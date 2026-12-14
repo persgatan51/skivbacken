@@ -89,6 +89,8 @@
   .spin{display:inline-block;width:14px;height:14px;border:2px solid var(--mut);border-top-color:transparent;border-radius:50%;animation:s 1s linear infinite;vertical-align:-2px;margin-right:6px}
   @keyframes s{to{transform:rotate(360deg)}}
   button.ico{padding:6px 10px}
+  button.ico.warn{position:relative}
+  button.ico.warn::after{content:'';position:absolute;top:2px;right:2px;width:9px;height:9px;border-radius:50%;background:#e5484d;box-shadow:0 0 0 2px var(--bg,#0f1115)}
   [hidden]{display:none !important}
   main{padding:0 0 20px}
   #gridView{padding:12px 14px 100px}
@@ -522,7 +524,7 @@ function applyInfo(r, j) {
   r.genre = (j.genres || []).slice(0, 3);
   r.style = (j.styles || []).slice(0, 4);
   if (!r.year && j.year) r.year = j.year;
-  if (!r.tracks && j.tracklist) r.tracks = j.tracklist.map(t => ({ p: t.position || '', t: t.title || '', d: t.duration || '', h: t.type_ === 'heading' }));
+  if (!r.tracks && j.tracklist && !chosenRel(r)) r.tracks = mapTracks(j);   // vald pressning: dess egen låtlista (fetchTracks)
   if (r.dType === 'master' && j.main_release && !r.rid) r.rid = j.main_release;
   // Skivor som lagts till från diskografin har bara en liten bild; byt till den stora. Album som byggts av en
   // utgåva i sökningen (coverRel) har pressningens omslag; byt även den lilla bilden mot albumets.
@@ -789,10 +791,14 @@ async function showVersions(r, masterId, box = $('#dVersList'), done = () => dra
       const el = e.target.closest('.cand'); if (!el) return;
       const x = vs[+el.dataset.i];
       box.dataset.ro = '';   // en pågående dödvax-sökning behövs inte längre
+      const changed = x.id !== r.rid || !r.relLabel;
       r.rid = x.id;
       r.relLabel = [x.format, x.country, x.released, x.catno].filter(Boolean).join(' · ');
-      // Ny utgåva = nytt pris och ny historik.
-      r.price = null; delete r.priceErr; delete r.priceHist; saveRecs(); done();
+      // Ny utgåva = nytt pris och ny historik, och pressningens låtlista (sidor och bonusspår kan skilja).
+      r.price = null; delete r.priceErr; delete r.priceHist;
+      if (changed) delete r.tracks;
+      saveRecs(); done();
+      if (changed && cur === r && $('#dTracks')) { $('#dTracks').innerHTML = '<div class="msg"><span class="spin"></span>Hämtar låtlistan…</div>'; loadTracks(r); }
     };
     const ro = box.querySelector('.roIn');
     if (ro) ro.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); roSearch(r, vs, box); } };
@@ -1298,7 +1304,7 @@ Vilken skiva är det? Svara ENBART med JSON, null för det du inte vet:
 {"artist": "...", "title": "...", "year": 1977, "catno": "...", "confidence": "high|medium|low"}
 Om du känner igen omslaget utan text, fyll i artist och title ändå.`;
   const models = cfg.geminiModel ? [cfg.geminiModel, ...GEMINI_MODELS.filter(m => m !== cfg.geminiModel)] : GEMINI_MODELS;
-  let last = '';
+  let last = '', perMin = false;
   for (const model of models) {
     if (Date.now() > deadline - 3000) { last = last || 'timeout'; break; }
     const call = async () => {
@@ -1335,6 +1341,25 @@ Om du känner igen omslaget utan text, fyll i artist och title ändå.`;
       return { ...JSON.parse(m[0]), model };
     }
     if (r.status === 400 && /API key/i.test(j.error?.message || '')) throw new Error('Gemini godkände inte nyckeln. Kolla den under ⚙︎.');
+    if (r.status === 429) {
+      // Gratisnivån har en gräns per minut och en per dag; båda ger 429. Gäller det minuten och Google säger hur
+      // länge vi ska vänta (RetryInfo, t.ex. "23s") väntar vi och försöker igen med samma modell, om tiden räcker.
+      const day = /per ?day|PerDay/i.test(JSON.stringify(j.error || {}));
+      if (!day) perMin = true;
+      const wait = parseFloat((j.error?.details || []).find(d => /RetryInfo/.test(d['@type'] || ''))?.retryDelay) || 0;
+      if (!day && wait > 0 && wait <= 30 && Date.now() + wait * 1000 + 8000 < deadline) {
+        note(`Gemini vill att vi väntar ${Math.ceil(wait)} s…`);
+        await sleepMs(wait * 1000 + 500);
+        try { ({ r, j } = await call()); } catch (e) { last = e.name === 'AbortError' ? 'timeout' : 'network'; continue; }
+        if (r.ok) {
+          gemCount(1);
+          const text = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+          const m = text.match(/\{[\s\S]*\}/);
+          if (!m) throw new Error('Kunde inte tolka svaret från Gemini.');
+          return { ...JSON.parse(m[0]), model };
+        }
+      }
+    }
     // 429 = dagens gratisanrop slut för modellen, 404 = modellen finns inte. Prova nästa (egen kvot per modell).
     last = j.error?.message || String(r.status);
     // 500/503 = tillfälligt fel eller överbelastad modell (vanligt på gratisnivån): prova nästa modell.
@@ -1342,6 +1367,8 @@ Om du känner igen omslaget utan text, fyll i artist och title ändå.`;
   }
   const err = new Error(last === 'timeout' ? 'Gemini svarade inte i tid.'
     : last === 'network' ? 'Ingen kontakt med Gemini. Kolla nätet.'
+    // "Dagens anrop slut" bara när Google säger att det är dagsgränsen; annars är det gränsen per minut.
+    : perMin ? 'Gemini har fått för många frågor i rad. Vänta en minut och försök igen.'
     : /quota|429|exhausted/i.test(last) ? 'Dagens gratisanrop till Gemini är slut.'
     : /overload|unavailable|503|500/i.test(last) ? 'Gemini är överbelastat just nu. Försök igen om en stund.' : 'Gemini: ' + last);
   // retry = det kan gå senare (tidsgräns, nätet, dagens kvot, överbelastning), så fotot sparas för ett nytt försök.
@@ -1371,10 +1398,12 @@ async function findFromScan(scan) {
   const seen = new Map();
   const best = () => Math.max(0, ...[...seen.values()].map(c => c.score));
   const add = (res, bonus = 0) => res.map(toCand).forEach(c => {
-    if (seen.has(c.dId)) return;
+    // Album och utgåvor har egna nummerserier hos Discogs, så typen ingår i nyckeln.
+    const k = c.dType + c.dId;
+    if (seen.has(k)) return;
     const toks = norm(c.artist + ' ' + c.title).split(' ').filter(w => w.length > 1);
     const hit = toks.length ? toks.filter(w => words.has(w)).length / toks.length : 0;
-    seen.set(c.dId, { ...c, score: hit + bonus });
+    seen.set(k, { ...c, score: hit + bonus });
   });
   // 1. Streckkod ger nästan alltid exakt rätt utgåva.
   for (const code of scan.barcodes || []) add(await dgSearchR({ barcode: code.replace(/\D/g, ''), type: 'release' }), 2);
@@ -1722,13 +1751,14 @@ function showCands(cands, fromText = false) {
   }
   $('#addResults').innerHTML = cands.map((c, i) => {
     const mine = addedNow.has(i) && recs.find(r => r.id === addedNow.get(i));
-    const ex = !mine && findExisting(c);
+    const ex = !mine && findExistingBest([c]);
     const meta = [c.year, c.format, c.label, c.country].filter(Boolean).join(' · ');
     return `<div class="cand">
       ${c.thumb ? `<img src="${esc(c.thumb)}" alt="">` : '<div class="ph">♪</div>'}
       <div><div class="t">${esc(c.title)}</div><div class="m">${esc(c.artist)}</div><div class="m">${esc(meta)}</div>
         <div class="btns">${mine ? `<span class="m" style="color:var(--sp);align-self:center">✓ Tillagd under ${mine.status === 'have' ? 'Har' : 'Vill ha'}</span>
-          <button data-undo="${i}">Ångra</button>` : ex ? `<span class="m">Finns redan under ${ex.status === 'have' ? 'Har' : 'Vill ha'}</span>` : `
+          <button data-undo="${i}">Ångra</button>` : ex?.status === 'want' ? `<span class="m" style="align-self:center">Står på önskelistan</span>
+          <button data-buy="${i}">Köpt – flytta till Har</button>` : ex ? `<span class="m">Finns redan under Har</span>` : `
           <button data-i="${i}" data-s="have" class="${addDefault === 'have' ? 'on' : ''}">Har den</button>
           <button data-i="${i}" data-s="want" class="${addDefault === 'want' ? 'on' : ''}">Vill ha</button>`}</div>
       </div></div>`;
@@ -1751,6 +1781,13 @@ $('#addResults').addEventListener('click', async e => {
     const i = +u.dataset.undo, id = addedNow.get(i);
     recs = recs.filter(r => r.id !== id); markDeleted(id); addedNow.delete(i);
     saveRecs(); render(); showCands(lastCands); toast('Ångrat');
+    return;
+  }
+  const by = e.target.closest('button[data-buy]');
+  if (by) {
+    const c = lastCands[+by.dataset.buy], r = c && findExistingBest([c]);
+    if (r && r.status === 'want') { moveToHave(r, c); render(); toast(`${r.title} flyttad till Har`); }
+    showCands(lastCands);
     return;
   }
   const b = e.target.closest('button[data-i]'); if (!b) return;
@@ -1876,21 +1913,34 @@ function setStatus(s) {
   $('#dHave').classList.toggle('on', s === 'have'); $('#dWant').classList.toggle('on', s === 'want');
   toast(s === 'have' ? 'Flyttad till Har' : 'Flyttad till Vill ha');
 }
+let detailBack = null;   // vyn som detaljvyn öppnades från (inventeringen), dit man kommer när man stänger den
 const closeDetail = () => {
+  detailBack = null;
   $('#detail').classList.remove('open'); cur = null;
   LS.set('sh.ownFor', null);   // ett foto som kommer efter detta gäller inte ett eget foto av skivan
   freeOwnUrls();
 };
-$('#detail').addEventListener('click', e => { if (e.target.id === 'detail') closeDetail(); });
+// Stängd av användaren (tryck utanför eller bakåt): tillbaka till vyn detaljvyn öppnades från.
+function closeDetailBack() { const b = detailBack; closeDetail(); if (b) b(); }
+$('#detail').addEventListener('click', e => { if (e.target.id === 'detail') closeDetailBack(); });
 
+// Låtlistan hämtas från den pressning man valt. Ett album har annars huvudutgåvans låtlista, som ofta är
+// en CD (1, 2, 3 … i stället för A1, B1), och då kan "Nu spelas" inte dela upp skivan i sidor.
+function chosenRel(r) { return r.dType === 'master' && r.relLabel && r.rid ? r.rid : 0; }
+function mapTracks(j) { return (j.tracklist || []).map(t => ({ p: t.position || '', t: t.title || '', d: t.duration || '', h: t.type_ === 'heading' })); }
+// Hämtar låtlistan (och, för albumet självt, år/genre/omslag). Används av detaljvyn, kvällens kö och "Nu spelas".
+async function fetchTracks(r) {
+  const rel = chosenRel(r);
+  if (rel) { r.tracks = mapTracks(await dg(`/releases/${rel}`)); return; }   // pressningens år och omslag gäller inte albumet
+  const j = await dg(r.dType === 'master' ? `/masters/${r.dId}` : `/releases/${r.dId}`);
+  r.tracks = mapTracks(j);
+  if (applyInfo(r, j)) scheduleRender(true);
+}
 async function loadTracks(r) {
   if (r.tracks) return;
   if (!r.dId) { if (cur === r) $('#dTracks').innerHTML = '<div class="msg">Ingen låtlista.</div>'; return; }
   try {
-    const path = r.dType === 'master' ? `/masters/${r.dId}` : `/releases/${r.dId}`;
-    const j = await dg(path);
-    r.tracks = (j.tracklist || []).map(t => ({ p: t.position || '', t: t.title || '', d: t.duration || '', h: t.type_ === 'heading' }));
-    if (applyInfo(r, j)) scheduleRender(true);
+    await fetchTracks(r);
     saveRecs({ bg: true });
     if (cur === r) drawTracks();
   } catch (e) {
@@ -2096,8 +2146,21 @@ $('#btnImport').onclick = () => {
 };
 
 /* ---------------- Ändringslogg (nyast överst) ---------------- */
-const WEB_VERSION = '2026-12-07';
+const WEB_VERSION = '2026-12-14';
 const CHANGELOG = [
+  { d: '2026-12-14', t: 'Rättningar från veckogranskningen', i: [
+    'Rättat: skivor på önskelistan som du skannar eller söker fram i Lägg till kan flyttas till Har direkt ("Köpt – flytta till Har"). Snabbskanningen flyttar dem av sig själv i stället för att säga "Fanns redan".',
+    'Rättat: "Nu spelas" och låtlistan använder den pressning du valt, så att sidorna A/B och speltiden stämmer (albumets standardlista är ofta en CD).',
+    'Rättat: en skiva räknas som spelad först när du trycker "Nålen är nere", inte redan när du öppnar "Nu spelas".',
+    'Förbättrat: "Nu spelas" släpper skärmen 10 minuter efter att skivan tagit slut (eller efter 45 minuter om du aldrig startade), så att den inte lyser hela natten. Ett tryck slår på den igen.',
+    'Rättat: inventeringen bockar av rätt exemplar när du har flera pressningar av samma album, uppdaterar bara raden du trycker på (ingen hoppande lista), slutar skanna när du stängt den, och du kommer tillbaka till den när du stänger en skiva du öppnat därifrån.',
+    'Rättat: bakåtknappen i Inventering, Skivquiz, Städa samlingen och Avdelare går tillbaka till Statistik i stället för att stänga allt.',
+    'Rättat: när Geminis gräns per minut slår till står det inte längre att dagens gratisanrop är slut. Appen väntar och försöker igen när Google säger hur länge.',
+    'Rättat: när du letar pressning via texten i dödvaxet står det bara "troligen din pressning" när en enda pressning har den texten.',
+    'Förbättrat: röd prick på ⚙︎ så länge den automatiska backupen inte fungerar.',
+    'Rättat: "Hämta backup" byter inte längre tyst vilken fil backupen sparas i (en äldre kopia du hämtade kunde skrivas över). Appen frågar först. Kräver senaste appversionen (skal v11).',
+    'Säkrare: appen går inte längre att felsöka via USB, och Androids egen molnbackup tar inte med dina nycklar (skal v11).',
+    'Rättat: en trasig låtlista i en backupfil kan inte längre få sökningen att sluta fungera.' ] },
   { d: '2026-12-07', t: 'Säkrare egna foton och rättningar från veckogranskningen', i: [
     'Ny: "Spara foton" och "Hämta foton" under ⚙︎ (backupavsnittet). Egna foton av dina exemplar sparas i en egen fil, t.ex. på Google Drive, och kan hämtas in i en ny telefon. Kräver senaste appversionen (skal v10).',
     'Rättat: ett foto från "Fota många" kunde sparas som eget foto på en annan skiva om Android stängde appen medan kameran var öppen.',
@@ -2308,7 +2371,12 @@ function cleanRec(r) {
   if (o.spotifyId && !/^\w{1,40}$/.test(o.spotifyId)) delete o.spotifyId;
   if (o.loan) o.loan = o.loan.to ? { to: str(o.loan.to, 60), at: num(o.loan.at) || Date.now() } : undefined;
   for (const k of ['genre', 'style']) if (k in o) o[k] = Array.isArray(o[k]) ? o[k].map(x => str(x, 40)).slice(0, 4) : [];
-  if (o.tracks && !Array.isArray(o.tracks)) delete o.tracks;
+  // Låtlistan: bara riktiga låtrader (en trasig rad, t.ex. null, fick sökningen och "Nu spelas" att krascha).
+  if ('tracks' in o) {
+    if (Array.isArray(o.tracks)) o.tracks = o.tracks.filter(t => t && typeof t === 'object').slice(0, 120)
+      .map(t => ({ p: str(t.p, 12), t: str(t.t, 200), d: str(t.d, 12), ...(t.h ? { h: true } : {}) }));
+    else delete o.tracks;
+  }
   if ('priceHist' in o) { o.priceHist = compactHist(o.priceHist); if (!o.priceHist) delete o.priceHist; }
   if (o.price) o.price = cleanPrice(o.price);
   if ('tidySkip' in o) { o.tidySkip = Array.isArray(o.tidySkip) ? o.tidySkip.filter(k => ['cover', 'info', 'release', 'spotify', 'price'].includes(k)) : []; if (!o.tidySkip.length) delete o.tidySkip; }
@@ -2425,7 +2493,14 @@ function bkProblem() {
   if (Date.now() - b.at > 7 * DAY && edit > b.at) return `Senaste lyckade backup är ${Math.floor((Date.now() - b.at) / DAY)} dagar gammal.`;
   return '';
 }
+// Röd prick på ⚙︎ så länge backupen inte fungerar, så att varningen inte försvinner med en toast.
+function bkBadge() {
+  const p = bkProblem(), b = $('#btnSettings');
+  b.classList.toggle('warn', !!p);
+  b.setAttribute('aria-label', p ? 'Inställningar – backupen fungerar inte' : 'Inställningar');
+}
 function bkWarn(force = false) {
+  bkBadge();
   const p = bkProblem(); if (!p) return;
   // Högst en gång per dygn, så att den inte tjatar vid varje ändring.
   if (!force && Date.now() - LS.get('sh.bkWarnAt', 0) < DAY) return;
@@ -2437,7 +2512,7 @@ async function driveSave(mode = 'save') {
   try {
     const name = await native(id => App.saveBackup(backupJson(), id, mode));
     LS.set('sh.bk', { at: Date.now(), name });
-    LS.set('sh.bkErr', null);
+    LS.set('sh.bkErr', null); bkBadge();
     if (mode !== 'auto') toast(`Backup sparad i ${name}`);
     if ($('#settings').classList.contains('open')) bkInfo();
   } catch (e) {
@@ -2451,12 +2526,27 @@ async function driveSave(mode = 'save') {
     }
   }
 }
+// Efter "Hämta backup". Skal v11 byter inte längre tyst backupfil när man hämtar en annan fil (t.ex. en äldre
+// kopia), utan frågar. Äldre skal byter alltid, så då sägs det rakt ut vilken fil backupen nu sparas i.
+function afterLoad(msg) {
+  msg += '.';
+  openSettings();
+  if (nativeVer() >= 11) {
+    const other = App.openedBackup(), now = App.backupName();
+    if (other) {
+      toast(`${msg} Backupen sparas fortfarande i ${now || 'samma fil som förut'}. Tryck här för att i stället spara den i ${other}.`, 10000, () => {
+        const n = App.useOpenedBackup(); bkInfo(); toast(`Backupen sparas nu i ${n || other}`);
+      });
+      return;
+    }
+  } else if (nativeVer() >= 3 && App.backupName()) msg += ` Backupen sparas från och med nu i ${App.backupName()}.`;
+  toast(msg, 6000);
+}
 async function driveLoad() {
   if (nativeVer() < 3) { toast('Installera senaste appversionen för att hämta från Drive.'); return; }
   try {
     const text = await native(id => App.loadBackup(id));
-    toast(mergeMsg(mergeBackup(JSON.parse(text))), 4000);
-    openSettings();
+    afterLoad(mergeMsg(mergeBackup(JSON.parse(text))));
   } catch (e) {
     if (e.message !== 'cancel') toast(e instanceof SyntaxError ? 'Filen ser inte ut som en backup från Skivbacken.' : e.message, 4000);
   }
@@ -2483,7 +2573,7 @@ $('#bkPick').onclick = () => driveSave('pick');
 $('#bkLoad').onclick = driveLoad;
 $('#ownSave').onclick = () => ownExport();
 $('#ownLoad').onclick = () => ownImport();
-$('#bkAuto').onchange = e => { cfg.bkAuto = e.target.checked; saveCfg(); if (cfg.bkAuto) driveSave('save'); };
+$('#bkAuto').onchange = e => { cfg.bkAuto = e.target.checked; saveCfg(); bkBadge(); if (cfg.bkAuto) driveSave('save'); };
 $('#btnLog').onclick = openLog;
 
 /* ---------------- Snabbskanning av många skivor ---------------- */
@@ -2512,6 +2602,21 @@ function dropQueue(i) {
 }
 // Samma Discogs-post (id och typ, en master och en utgåva kan ha samma nummer) eller samma album.
 const findExisting = c => recs.find(r => sameRec(r, c) || (c.masterId && r.masterId === c.masterId));
+// Som findExisting, men en skiva i Har går före en på önskelistan (man kan ha albumet på båda ställena).
+const findExistingBest = cands => { const ex = cands.map(findExisting).filter(Boolean); return ex.find(r => r.status === 'have') || ex[0] || null; };
+// En skiva på önskelistan som man har köpt: flytta den till Har. Är c en utgåva (streckkoden) som inte är den
+// som stod på önskelistan byts skivan till den utgåvan, med nytt pris. Används av butiksläget, snabbskanningen
+// och sökningen i Lägg till.
+function moveToHave(r, c = null) {
+  if (c && c.dType === 'release' && !ownsRelease(r, c)) {
+    for (const k of ['dType', 'dId', 'masterId', 'year', 'format', 'label', 'country', 'catno']) r[k] = c[k];
+    if (c.cover) { r.cover = c.cover; r.thumb = c.thumb; }
+    delete r.rid; delete r.price; delete r.priceHist; delete r.relLabel; delete r.tracks;
+  }
+  r.status = 'have'; r.added = Date.now(); delete r.dealSeen; delete r.watch;
+  saveRecs(); crateForget(r.id); gridSig = '';
+  return r;
+}
 let batching = false;
 async function batchScan() {
   if (nativeVer() < 3) { toast('Installera senaste appversionen från GitHub för snabbskanning.', 4000); return; }
@@ -2544,8 +2649,13 @@ async function batchScan() {
       }
       const masters = new Set(cands.map(c => c.masterId || 'r' + c.dId));
       // Har du något av albumen som streckkoden kan vara är det troligen den skivan.
-      const ex = cands.map(findExisting).find(Boolean);
-      if (ex) { st.dup++; box('Fanns redan: ' + esc(ex.title), esc(ex.artist)); }
+      const ex = findExistingBest(cands);
+      // Står albumet på önskelistan har du köpt det: flytta det till Har (med den skannade utgåvan om den är säker).
+      if (ex && ex.status === 'want' && masters.size === 1) {
+        moveToHave(ex, cands.length === 1 ? cands[0] : null);
+        st.added++; box('✓ Flyttad från önskelistan: ' + esc(ex.title), esc(ex.artist));
+      }
+      else if (ex) { st.dup++; box((ex.status === 'want' ? 'Står på önskelistan: ' : 'Fanns redan: ') + esc(ex.title), esc(ex.artist)); }
       else if (scanQueue.some(q => q.code === code)) { st.dup++; box('Ligger redan i "Att granska"', 'Streckkod ' + esc(code)); }
       else if (cands.length && masters.size === 1) {
         const rec = addRecFromCand(cands[0], 'have');
@@ -2966,15 +3076,10 @@ $('#shopSheet').addEventListener('click', e => {
       const { exact, album } = shopMatches(c);
       const r = exact.find(x => x.status === 'want') || album.find(x => x.status === 'want'); if (!r) break;
       // Stod albumet på önskelistan (eller en annan utgåva): byt till utgåvan du faktiskt köpte.
-      if (!ownsRelease(r, c)) {
-        for (const k of ['dType', 'dId', 'masterId', 'year', 'format', 'label', 'country', 'catno']) r[k] = c[k];
-        if (c.cover) { r.cover = c.cover; r.thumb = c.thumb; }
-        delete r.rid; delete r.price; delete r.priceHist; delete r.relLabel;
-      }
-      r.status = 'have'; r.added = Date.now(); delete r.dealSeen; delete r.watch;
+      moveToHave(r, c);
       const m = shop.market.get(c.dId);
       if (m && !m.loading && !m.err) { r.price = m; const v = valueOf(r); if (v) r.priceHist = addHistPoint(r.priceHist || [], { t: m.at, v: v.v, c: v.c }); }
-      saveRecs(); crateForget(r.id); gridSig = ''; render();
+      saveRecs(); render();
       toast(`${r.title} flyttad till Har`); shopDraw(); break;
     }
     case 'dg': if (c) openUrl(`https://www.discogs.com/${c.dType === 'master' ? 'master' : 'release'}/${c.dId}`); break;
@@ -3136,9 +3241,7 @@ const recSecs = r => (r.tracks || []).filter(t => !t.h).reduce((a, t) => a + dur
 // Hämtar låtlistan direkt (förgrund) om den saknas. Används av kvällens kö och "Nu spelas".
 async function ensureTracks(r) {
   if (r.tracks || !r.dId) return;
-  const j = await dg(r.dType === 'master' ? `/masters/${r.dId}` : `/releases/${r.dId}`);
-  if (applyInfo(r, j)) scheduleRender(true);
-  if (!r.tracks) r.tracks = [];
+  await fetchTracks(r);
   saveRecs({ bg: true });
 }
 // Hoppar fram till en skiva i backen: nästan hela vägen direkt, de sista skivorna med animation
@@ -3282,7 +3385,13 @@ async function npAwake(on) {
   } catch {}
 }
 // Webbläsarens wake lock släpps när man lämnar sidan; ta den igen när man kommer tillbaka.
-document.addEventListener('visibilitychange', () => { if (npOpen() && document.visibilityState === 'visible' && nativeVer() < 9) npAwake(true); });
+document.addEventListener('visibilitychange', () => { if (npOpen() && np.awakeOn && document.visibilityState === 'visible' && nativeVer() < 9) npAwake(true); });
+// Skärmen hålls tänd medan man lyssnar, men inte hur länge som helst: släpps 10 min efter att sidan tagit slut,
+// eller efter 45 min om nålen aldrig startats. Nästa tryck i vyn slår på den igen.
+function npKeep(on) { if (np.awakeOn === on) return; np.awakeOn = on; npAwake(on); }
+const NP_IDLE = 45 * 60000, NP_AFTER = 10 * 60;
+// Skivan räknas som spelad (senast spelad, bockas av i kvällens kö) först när nålen går ner, inte när vyn öppnas.
+function npPlayed() { if (np.r && !np.marked) { np.marked = true; markPlayed(np.r); } }
 // Sparar var man är i "Nu spelas", så att vyn (och klockan för att vända) kommer tillbaka om sidan laddas om –
 // t.ex. när Android stänger appen i bakgrunden eller telefonen byter till mörkt läge.
 function npSave() { LS.set('sh.np', np.r ? { id: np.r.id, side: np.side, start: np.start, flipped: np.flipped } : null); }
@@ -3297,12 +3406,12 @@ function npResume() {
 }
 function openNowPlaying(r, resume = null) {
   np.r = r; np.side = resume?.side || 0; np.start = resume?.start || 0; np.flipped = !!resume?.flipped;
-  if (!resume) markPlayed(r);
+  np.marked = !!resume; np.touched = Date.now(); np.awakeOn = null;
   npSave();
   if ($('#detail').classList.contains('open')) closeDetail();
   $('#npView').classList.add('open');
   $('#npView').scrollTop = 0;
-  npAwake(true);
+  npKeep(true);
   drawNp();
   if (!r.tracks && r.dId) {
     ensureTracks(r).then(() => { if (np.r === r) drawNp(); },
@@ -3313,7 +3422,7 @@ function openNowPlaying(r, resume = null) {
 function closeNp() {
   clearInterval(np.timer); np.timer = 0;
   $('#npView').classList.remove('open'); $('#npView').innerHTML = '';
-  np.r = null; npAwake(false); npSave();
+  np.r = null; np.awakeOn = null; npAwake(false); npSave();
 }
 function drawNp() {
   const r = np.r; if (!r) return;
@@ -3336,6 +3445,7 @@ function drawNp() {
       ${s ? `<button id="npGo" class="play">${np.start ? '↺ Börja om ' + esc(lowName(s.name)) : '▶ Nålen är nere – starta ' + esc(lowName(s.name))}</button>` : ''}
       ${nxt && nxt !== r ? `<button id="npNext">💿 Nästa i kvällens kö: ${esc(nxt.title)}</button>` : ''}
     </div>
+    ${window.App && nativeVer() < 9 ? `<p class="note">Uppdatera appen (ladda ner den senaste från GitHub, releasen "app") för att hålla skärmen tänd – annars släcks den och påminnelsen att vända kan komma sent.</p>` : ''}
     <div class="np-sim">${similarHtml(r)}</div>`;
   npTick();
 }
@@ -3351,6 +3461,7 @@ function npTick() {
   const known = s.tracks.every(t => durSec(t.d));
   const more = np.side < sides.length - 1, nextName = more ? sides[np.side + 1].name : '';
   if (!np.start) {
+    if (Date.now() - np.touched > NP_IDLE) npKeep(false);
     setH(bar, ''); setH(act, '');
     setH(clock, `${total ? `${esc(s.name)} är ${known ? '' : 'minst '}${fmtClock(total)} lång.` : 'Speltid saknas hos Discogs.'} Tryck på knappen när nålen går ner.`);
     return;
@@ -3360,6 +3471,7 @@ function npTick() {
   let acc = 0, curI = -1;
   if (known) s.tracks.forEach((t, i) => { if (el >= acc) curI = i; acc += durSec(t.d); });
   document.querySelectorAll('#npTr .tr').forEach((x, i) => x.classList.toggle('on', i === curI && el < total));
+  if (el > total + NP_AFTER && (known || el > 3 * 3600)) npKeep(false);   // sidan är slut sedan en stund
   if (known && total && el >= total) {
     const nxt = tonightNext();
     if (!np.flipped) {
@@ -3384,12 +3496,13 @@ function npTick() {
 }
 $('#npView').addEventListener('click', e => {
   const r = np.r; if (!r) return;
+  np.touched = Date.now(); npKeep(true);   // ett tryck i vyn = man är där: håll skärmen tänd igen
   if (similarClick(e)) { if (np.r) drawNp(); return; }   // "Nästa i kvällens kö" kan ha ändrats
   if (e.target.closest('#npClose')) { closeNp(); return; }
   if (e.target.closest('#npNext,[data-nnext]')) { const n = tonightNext(); if (n) openNowPlaying(n); return; }
-  if (e.target.closest('#npGo')) { np.start = Date.now(); np.flipped = false; drawNp(); return; }
+  if (e.target.closest('#npGo')) { np.start = Date.now(); np.flipped = false; npPlayed(); drawNp(); return; }
   const sg = e.target.closest('[data-sgo]');
-  if (sg) { np.side = +sg.dataset.sgo; np.start = Date.now(); np.flipped = false; drawNp(); $('#npView').scrollTop = 0; return; }
+  if (sg) { np.side = +sg.dataset.sgo; np.start = Date.now(); np.flipped = false; npPlayed(); drawNp(); $('#npView').scrollTop = 0; return; }
   const sd = e.target.closest('[data-side]');
   if (sd) { np.side = +sd.dataset.side; np.start = 0; np.flipped = false; drawNp(); return; }
   const tr = e.target.closest('#npTr .tr[data-ti]');
@@ -3397,7 +3510,7 @@ $('#npView').addEventListener('click', e => {
     // Klockan till början av låten man trycker på.
     const s = npSides(r)[np.side], i = +tr.dataset.ti;
     const before = s.tracks.slice(0, i).reduce((a, t) => a + durSec(t.d), 0);
-    np.start = Date.now() - before * 1000; np.flipped = false;
+    np.start = Date.now() - before * 1000; np.flipped = false; npPlayed();
     drawNp();
   }
 });
@@ -3462,7 +3575,8 @@ async function roSearch(r, vs, box, extra = 0) {
       }
       const s = roScore(parts, vals);
       if (s >= 0.6) hits.push({ x, i, s, vals });
-      if (s >= 0.95 && parts.every(p => p.length >= 5)) break;   // säker träff: sluta leta
+      // Säker träff: sluta leta. Bara när texten är lång; en kort text (t.ex. YEX773) delas ofta av flera pressningar.
+      if (s >= 0.95 && parts.join('').length >= 10) break;
     }
   } catch (e) {
     if (box.dataset.ro === my) res.innerHTML = `<p class="note">${esc(e.message)}</p>`;
@@ -3471,8 +3585,14 @@ async function roSearch(r, vs, box, extra = 0) {
   if (box.dataset.ro !== my || !box.isConnected) return;
   hits.sort((a, b) => b.s - a.s);
   const left = order.length - lim;
+  // "Troligen din pressning" bara när översta träffen är ensam om sin poäng och texten är tillräckligt lång.
+  const ties = hits.filter(h => h.s >= hits[0]?.s - 0.001).length;
+  const head = !hits.length ? '' : hits[0].s < 0.95 ? 'De här stämmer bäst:'
+    : ties > 1 ? `${ties} pressningar har den texten – skriv av mer (t.ex. bokstaven eller siffran efter bindestrecket, eller den andra sidan) för att skilja dem åt:`
+    : parts.join('').length < 6 ? 'De här stämmer – skriv av mer av texten för att vara säker:'
+    : 'Det här är troligen din pressning:';
   res.innerHTML = (hits.length
-    ? `<p class="note">${hits[0].s >= 0.95 ? 'Det här är troligen din pressning:' : 'De här stämmer bäst:'}</p>` + hits.slice(0, 5).map(h => `
+    ? `<p class="note">${head}</p>` + hits.slice(0, 5).map(h => `
       <div class="cand" data-i="${h.i}" style="cursor:pointer">
         ${h.x.thumb ? `<img src="${esc(h.x.thumb)}" alt="">` : '<div class="ph">♪</div>'}
         <div><div class="t">${esc([h.x.format, h.x.country, h.x.released].filter(Boolean).join(' · '))}</div>
@@ -3495,7 +3615,13 @@ $('#statsSheet').addEventListener('click', e => {
   if (e.target.closest('#stInv')) { openInv(); return; }
   if (e.target.closest('#stQuiz')) { quiz.q = null; openQuiz(); return; }
   const ri = e.target.closest('[data-rid]');
-  if (ri) { closeStats(); openDetail(ri.dataset.rid); return; }
+  if (ri) {
+    // Från inventeringen eller Städa samlingen: tillbaka dit (samma plats i listan) när detaljvyn stängs.
+    const back = $('#invView') ? openInv : $('#tidyView') ? openTidy : null, y = $('#statsSheet .panel').scrollTop;
+    closeStats(); openDetail(ri.dataset.rid);
+    detailBack = back && (() => { back(); $('#statsSheet .panel').scrollTop = y; });
+    return;
+  }
   const m = e.target.closest('[data-missing]');
   if (m) { openMissing(m.dataset.missing); return; }
   const fb = e.target.closest('[data-fk]');
@@ -3529,9 +3655,9 @@ function openInv() {
   const pct = have.length ? Math.round(100 * seenN / have.length) : 0;
   $('#statsBody').innerHTML = `<div id="invView">
     <div class="row"><button id="invBack">‹ Statistik</button><h2 style="flex:1;text-align:center">Inventering</h2><button id="closeStats">Stäng</button></div>
-    <div class="kpi" style="margin-top:10px"><span>Hittade på hyllan</span><b>${seenN} av ${have.length}</b>
-      <span>${pct} % · påbörjad ${esc(new Date(inv.at).toLocaleDateString('sv-SE'))}</span>
-      <div class="np-bar" style="margin-top:6px"><i style="width:${pct}%"></i></div></div>
+    <div class="kpi" style="margin-top:10px"><span>Hittade på hyllan</span><b id="invN">${seenN} av ${have.length}</b>
+      <span><span id="invPct">${pct}</span> % · påbörjad ${esc(new Date(inv.at).toLocaleDateString('sv-SE'))}</span>
+      <div class="np-bar" style="margin-top:6px"><i id="invBar" style="width:${pct}%"></i></div></div>
     <p class="note">Gå längs hyllan och bocka av varje skiva du ser${nativeVer() >= 3 ? ', eller skanna streckkoden' : ''}. Du kan ta ett fack i taget – det sparas tills du börjar om.</p>
     <div class="actions">
       ${nativeVer() >= 3 ? `<button class="play" id="invScan">${invState.scanning ? '<span class="spin"></span>Skannar…' : '📷 Skanna streckkoder'}</button>` : ''}
@@ -3539,7 +3665,7 @@ function openInv() {
         <button id="invReset">Börja om</button></div>
     </div>
     <input id="invQ" type="search" placeholder="Sök artist eller skiva" value="${esc(invState.q)}" style="width:100%;margin-top:12px">
-    <h3>${invState.showSeen ? 'Alla Har-skivor' : seenN === have.length ? 'Alla hittade! 🎉' : `Inte hittade än (${have.length - seenN})`}</h3>
+    <h3 id="invH">${invHead(seenN, have.length)}</h3>
     <div class="rlist inv">${shown.slice(0, 150).map(r => `
       <div class="ri${inv.seen[r.id] ? ' seen' : ''}" data-rid="${esc(r.id)}">
         ${r.thumb || r.cover ? `<img src="${esc(r.thumb || r.cover)}" alt="" loading="lazy">` : '<div class="ph">♪</div>'}
@@ -3553,6 +3679,26 @@ function openInv() {
   $('#statsSheet').classList.add('open');
   panel.scrollTop = keep;
 }
+const invHead = (seenN, n) => invState.showSeen ? 'Alla Har-skivor' : seenN === n ? 'Alla hittade! 🎉' : `Inte hittade än (${n - seenN})`;
+// Efter en bock: uppdatera bara raden och räknarna. Att rita om hela listan (upp till 150 rader med omslag)
+// vid varje tryck blev ryckigt, och listan hoppade.
+function invUpdate(r) {
+  const row = [...document.querySelectorAll('#invView .ri[data-rid]')].find(x => x.dataset.rid === r.id);
+  const on = !!inv.seen[r.id];
+  if (row) {
+    if (on && !invState.showSeen) row.remove();
+    else {
+      row.classList.toggle('seen', on);
+      const b = row.querySelector('[data-invt]'); if (b) { b.classList.toggle('on', on); b.textContent = on ? '✓ Hittad' : 'Hittad'; }
+    }
+  }
+  const have = recs.filter(x => x.status === 'have'), seenN = have.filter(x => inv.seen[x.id]).length;
+  const pct = have.length ? Math.round(100 * seenN / have.length) : 0;
+  if ($('#invN')) $('#invN').textContent = `${seenN} av ${have.length}`;
+  if ($('#invPct')) $('#invPct').textContent = pct;
+  if ($('#invBar')) $('#invBar').style.width = pct + '%';
+  if ($('#invH')) $('#invH').textContent = invHead(seenN, have.length);
+}
 function invMark(r, on = true) {
   if (on) inv.seen[r.id] = Date.now(); else delete inv.seen[r.id];
   invSave();
@@ -3565,6 +3711,7 @@ async function invScan() {
   let n = 0;
   try {
     for (;;) {
+      if (!invOpen()) break;   // man har stängt inventeringen mellan två skanningar
       let code;
       try { code = await native(id => App.scanBarcode(id)); }
       catch (e) { if (e.message !== 'cancel') toast('Skannern: ' + e.message.replace(/^fail:/, ''), 4000); break; }
@@ -3573,13 +3720,16 @@ async function invScan() {
       const res = await searchBarcode(code, msg => toast(msg + ' – försöker igen…', 8000));
       if (res.err) { toast(res.err.message, 4000); break; }
       const have = recs.filter(r => r.status === 'have');
-      // Exakt utgåva först, annars samma album.
-      const r = res.cands.map(c => have.find(x => ownsRelease(x, c))).find(Boolean)
-        || res.cands.map(c => have.find(x => sameRec(x, c) || (c.masterId && x.masterId === c.masterId))).find(Boolean);
+      // Exakt utgåva först, annars samma album. Har du flera exemplar väljs i första hand ett som inte är avbockat,
+      // så att originalet och nypressen inte bockas av som samma skiva.
+      const pick = test => { const all = have.filter(x => res.cands.some(c => test(x, c))); return { all, r: all.find(x => !inv.seen[x.id]) || all[0] }; };
+      let m = pick(ownsRelease);
+      if (!m.r) m = pick((x, c) => sameRec(x, c) || (c.masterId && x.masterId === c.masterId));
+      const r = m.r;
       if (r) {
         const again = !!inv.seen[r.id];
         invMark(r); n++;
-        toast(again ? `Redan hittad: ${r.title}` : `✓ ${r.title} – ${r.artist}`, 2500);
+        toast(again ? `Redan hittad: ${r.title}` : `✓ ${r.title} – ${r.artist}${m.all.length > 1 ? ` (du har ${m.all.length} exemplar – bocka av rätt för hand om det blev fel)` : ''}`, m.all.length > 1 ? 4500 : 2500);
       } else toast(res.cands.length ? `Inte i din samling: ${res.cands[0].title}` : 'Streckkoden finns inte hos Discogs. Bocka av för hand.', 3500);
       if (invOpen()) openInv();
       await sleepMs(900);
@@ -3595,7 +3745,7 @@ function invClick(e) {
   const t = e.target.closest('[data-invt]');
   if (t) {
     const r = recs.find(x => x.id === t.dataset.invt); if (!r) return true;
-    invMark(r, !inv.seen[r.id]); openInv(); return true;
+    invMark(r, !inv.seen[r.id]); invUpdate(r); return true;
   }
   const b = e.target.closest('#invBack,#invScan,#invSeen,#invReset');
   if (!b) return false;
@@ -4587,8 +4737,7 @@ async function checkPending() {
     } else if (p.type === 'save') {
       driveSave('save');
     } else if (p.type === 'load' && p.data) {
-      toast(mergeMsg(mergeBackup(JSON.parse(p.data))), 4000);
-      openSettings();
+      afterLoad(mergeMsg(mergeBackup(JSON.parse(p.data))));
     } else if (p.type === 'error') toast(p.data, 4000);
     if (p.type !== 'photo' && !cov.active) LS.set('sh.covmode', false);   // gammal markering från ett avbrutet snabbläge
   } catch (e) {
@@ -4608,9 +4757,12 @@ window.__back = () => {
   if (shopOpen()) { closeShop(); return true; }
   if (seriesOpen()) { seriesState.seq++; if (seriesState.key) openSeries(''); else openStats(); return true; }
   if (gapsOpen()) { gapsState.run++; gapsState.busy = ''; openStats(); return true; }
+  // Inventering, Skivquiz, Städa samlingen och Avdelare: bakåt = "‹ Statistik", som knappen i vyn.
+  const sub = statsOpen() && $('#statsBody').querySelector('#invBack,#quizBack,#tidyBack');
+  if (sub) { sub.click(); return true; }
   if (statsOpen()) { closeStats(); return true; }
   if ($('#settings').classList.contains('open')) { closeSettings(); return true; }
-  if ($('#detail').classList.contains('open')) { closeDetail(); return true; }
+  if ($('#detail').classList.contains('open')) { closeDetailBack(); return true; }
   if ($('#addView').classList.contains('open')) { closeAdd(); return true; }
   return false;
 };

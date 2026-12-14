@@ -62,7 +62,9 @@ import java.util.concurrent.Executors
  *  - genvägar på appikonen (res/xml/shortcuts.xml), som öppnar t.ex. butiksläget direkt (v8),
  *  - App.keepAwake(): håller skärmen tänd medan "Nu spelas" visas (v9),
  *  - App.fileCreate/fileWrite/fileClose och fileOpen/fileReadLine: en egen fil (t.ex. foton av exemplaren)
- *    som skrivs och läses rad för rad, utan att backupfilen byts (v10).
+ *    som skrivs och läses rad för rad, utan att backupfilen byts (v10),
+ *  - App.openedBackup()/useOpenedBackup(): "Hämta backup" byter inte längre tyst vilken fil backupen sparas i
+ *    när man hämtar en annan fil; webbappen frågar först (v11).
  *
  * Bryggan App.* svarar bara när sidan som visas är webbappen (inte t.ex. Spotifys inloggningssidor).
  */
@@ -483,6 +485,19 @@ class MainActivity : Activity() {
     // Filnamnet sparas så att App.backupName() kan svara direkt utan att fråga Drive (som kan vara långsamt).
     private fun rememberName(uri: Uri): String = nameOf(uri).also { prefs.edit().putString("backupName", it).apply() }
 
+    /** En fil man hämtat en backup från. Finns ingen backupfil än (t.ex. ny telefon) blir den backupfilen, som
+     *  förut. Annars sparas den bara som "hämtad fil", så att en äldre kopia inte skrivs över vid nästa ändring;
+     *  webbappen frågar om backupen ska sparas där i stället (useOpenedBackup). */
+    private fun openedFile(uri: Uri) {
+        val saved = prefs.getString("backupUri", null)
+        if (saved == null) { keep(uri); worker.execute { rememberName(uri) }; return }
+        if (saved == uri.toString()) { prefs.edit().remove("openedUri").remove("openedName").apply(); return }
+        try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+        catch (_: Exception) {}
+        prefs.edit().putString("openedUri", uri.toString()).putString("openedName", "den hämtade filen").apply()
+        worker.execute { prefs.edit().putString("openedName", nameOf(uri)).apply() }
+    }
+
     private fun pickSave(json: String, id: String) {
         pendingSaveJson = json; pendingSaveId = id
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -516,13 +531,12 @@ class MainActivity : Activity() {
         } else {
             val id = pendingOpenId
             if (id == null) {
-                if (resultCode == RESULT_OK && uri != null) { keep(uri); setPending("load", uri.toString()) }
+                if (resultCode == RESULT_OK && uri != null) { openedFile(uri); setPending("load", uri.toString()) }
                 return
             }
             pendingOpenId = null
             if (resultCode != RESULT_OK || uri == null) { reply(id, false, "cancel"); return }
-            keep(uri)   // fortsatta backuper sparas i samma fil
-            worker.execute { rememberName(uri) }
+            openedFile(uri)
             worker.execute {
                 try {
                     val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
@@ -563,7 +577,7 @@ class MainActivity : Activity() {
         // Bara webbappen får använda bryggan, inte andra sidor som visas i appen (t.ex. Spotifys inloggning).
         private fun trusted() = pageHost == HOST
 
-        @JavascriptInterface fun version(): String = if (trusted()) "10" else "0"
+        @JavascriptInterface fun version(): String = if (trusted()) "11" else "0"
 
         /** mode: "auto" = bara om en fil redan är vald, "save" = samma fil som förut (annars välj), "pick" = välj ny plats. */
         @JavascriptInterface fun saveBackup(json: String, id: String, mode: String) {
@@ -586,6 +600,20 @@ class MainActivity : Activity() {
         @JavascriptInterface fun loadBackup(id: String) { if (trusted()) runOnUiThread { pickOpen(id) } }
         @JavascriptInterface fun backupName(): String =
             if (!trusted() || prefs.getString("backupUri", null) == null) "" else prefs.getString("backupName", null) ?: "backupfilen"
+        /** Namnet på filen man senast hämtade en backup från, om den inte är backupfilen (v11). Annars "". */
+        @JavascriptInterface fun openedBackup(): String {
+            if (!trusted()) return ""
+            val o = prefs.getString("openedUri", null) ?: return ""
+            return if (o == prefs.getString("backupUri", null)) "" else prefs.getString("openedName", null) ?: "den hämtade filen"
+        }
+        /** Sparar framtida backuper i filen man senast hämtade (v11). Svarar med filnamnet, eller "" om ingen finns. */
+        @JavascriptInterface fun useOpenedBackup(): String {
+            if (!trusted()) return ""
+            val o = prefs.getString("openedUri", null) ?: return ""
+            val name = prefs.getString("openedName", null) ?: "den hämtade filen"
+            prefs.edit().putString("backupUri", o).putString("backupName", name).remove("openedUri").remove("openedName").apply()
+            return name
+        }
 
         /** Resultat som blev kvar efter att Android stängt appen. Svarar med JSON {type, data}. */
         @JavascriptInterface fun takePending(id: String) {
